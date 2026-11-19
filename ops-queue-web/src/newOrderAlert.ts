@@ -51,17 +51,25 @@ export function installAudioUnlock(onUnlocked?: () => void): () => void {
 }
 
 /** How many times one alert rings, so a busy counter notices it. */
-export const CHIME_REPEATS = 4;
+export const CHIME_REPEATS = 10;
 /** Seconds from the start of one chime to the next. */
 const CHIME_GAP_S = 1.1;
+/** Seconds the two tones of a single ring take. */
+const CHIME_RING_S = 0.72;
+
+/** How long a full `times`-ring alert lasts, in seconds. */
+export function chimeBurstSeconds(times = CHIME_REPEATS): number {
+  return (Math.max(1, times) - 1) * CHIME_GAP_S + CHIME_RING_S;
+}
 
 /**
- * Two rising tones, loud enough to hear over a busy counter, played `times`
- * times in a row (about a second apart).
+ * Two rising tones at full scale — as loud as the browser will play, so the
+ * device's own volume is the only ceiling — played `times` times in a row
+ * (about a second apart). Returns how long the whole alert lasts, in seconds.
  */
-export function playChime(times = CHIME_REPEATS): void {
+export function playChime(times = CHIME_REPEATS): number {
   const c = audio();
-  if (!c || c.state !== 'running') return;
+  if (!c || c.state !== 'running') return 0;
   const notes = [880, 1318.5]; // A5, E6
   for (let r = 0; r < Math.max(1, times); r++) {
     notes.forEach((freq, i) => {
@@ -71,13 +79,14 @@ export function playChime(times = CHIME_REPEATS): void {
       osc.type = 'sine';
       osc.frequency.value = freq;
       gain.gain.setValueAtTime(0.0001, start);
-      gain.gain.exponentialRampToValueAtTime(0.5, start + 0.02);
+      gain.gain.exponentialRampToValueAtTime(1, start + 0.02);
       gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.45);
       osc.connect(gain).connect(c.destination);
       osc.start(start);
       osc.stop(start + 0.5);
     });
   }
+  return chimeBurstSeconds(times);
 }
 
 export function desktopNotificationsSupported(): boolean {

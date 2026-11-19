@@ -19,6 +19,7 @@ import { OpsLoginScreen } from './OpsLoginScreen';
 import { defaultBase, readStoredBase, readStoredKey, STORAGE_BASE, STORAGE_KEY } from './opsSession';
 import { useOpsAuth } from './useOpsAuth';
 import {
+  chimeBurstSeconds,
   desktopNotificationsSupported,
   installAudioUnlock,
   playChime,
@@ -568,8 +569,8 @@ function dayLabel(ymd: string): string {
 
 const SOUND_PREF = 'moja_ops_new_order_sound';
 const DESKTOP_PREF = 'moja_ops_new_order_desktop';
-/** While new orders are unacknowledged, the chime repeats this often. */
-const CHIME_REPEAT_MS = 30_000;
+/** Silence between the end of one alert and the start of the next, while new orders are unacknowledged. */
+const CHIME_BREAK_MS = 30_000;
 
 function readPref(key: string, fallback: boolean): boolean {
   try {
@@ -759,10 +760,20 @@ export function App() {
   }, [rawPending]);
 
   // Keep ringing until someone presses "Got it", so a busy counter can't miss it.
+  // Each alert runs its full ten rings, then the counter gets 30 seconds of quiet
+  // before the next one starts.
   useEffect(() => {
     if (!soundOn || unseen.length === 0) return;
-    const t = window.setInterval(() => playChime(), CHIME_REPEAT_MS);
-    return () => window.clearInterval(t);
+    let timer = 0;
+    const scheduleNext = (afterMs: number) => {
+      timer = window.setTimeout(() => {
+        const burstS = playChime();
+        scheduleNext(burstS * 1000 + CHIME_BREAK_MS);
+      }, afterMs);
+    };
+    // The alert for the order that just arrived is still ringing; let it finish.
+    scheduleNext(chimeBurstSeconds() * 1000 + CHIME_BREAK_MS);
+    return () => window.clearTimeout(timer);
   }, [soundOn, unseen.length]);
 
   // The tab title shows the count, so it stands out among other tabs.
