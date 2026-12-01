@@ -103,6 +103,7 @@ export const MENU: MenuGroup[] = [
 export const IMPLEMENTED_VIEWS = new Set([
   'dashboard-overview',
   'customers-list',
+  'customer-reports',
   'customer-orders',
   'sales-catalog',
   'sales-shop-layout',

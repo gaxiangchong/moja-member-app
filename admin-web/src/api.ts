@@ -1189,6 +1189,36 @@ export async function applyMemberSpendRecalc(): Promise<SpendRecalcResult> {
   return parseCatalogResponse<SpendRecalcResult>(res);
 }
 
+/** The aggregate view of the membership behind Customer reports. */
+export type CustomerReport = {
+  members: number;
+  spend: {
+    bands: { key: string; label: string; members: number }[];
+    buyers: number;
+    totalCents: number;
+    averagePerBuyerCents: number;
+    medianPerBuyerCents: number;
+    topTenthSharePercent: number;
+  };
+  channels: {
+    inStoreOnly: number;
+    onlineOnly: number;
+    both: number;
+    neither: number;
+  };
+  reachability: {
+    mailable: number;
+    withEmail: number;
+    consented: number;
+    byTier: { tier: string; members: number; mailable: number }[];
+  };
+};
+
+export async function fetchCustomerReport(): Promise<CustomerReport> {
+  const res = await authorizedFetch('/admin/reports/customers');
+  return parseCatalogResponse<CustomerReport>(res);
+}
+
 /** What the Login PIN panel needs to know about a member. */
 export type CustomerLoginStatus = {
   id: string;

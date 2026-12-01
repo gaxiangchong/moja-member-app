@@ -12,6 +12,7 @@ import {
 import { DEFAULT_VIEW, groupIdForView, IMPLEMENTED_VIEWS, MENU } from './menu';
 import { OPEN_MEMBER_EVENT } from './memberNav';
 import { DashboardOverview } from './views/DashboardOverview';
+import { CustomerReports } from './views/CustomerReports';
 import { CustomersList } from './views/CustomersList';
 import { CustomerOrders } from './views/CustomerOrders';
 import { SalesCatalog } from './views/SalesCatalog';
@@ -194,6 +195,8 @@ function renderView(viewId: string) {
       return <DashboardOverview />;
     case 'customers-list':
       return <CustomersList />;
+    case 'customer-reports':
+      return <CustomerReports />;
     case 'customer-orders':
       return <CustomerOrders />;
     case 'sales-catalog':

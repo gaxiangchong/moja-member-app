@@ -8,6 +8,7 @@ import { AdminReportsController } from './admin-reports.controller';
 import { AdminController } from './admin.controller';
 import { AdminService } from './admin.service';
 import { CustomerPurchaseHistoryService } from './customer-purchase-history.service';
+import { CustomerReportsService } from './customer-reports.service';
 import { MemberSpendService } from './member-spend.service';
 import { ApprovalsService } from './approvals.service';
 import { FinanceReportService } from './finance-report.service';
@@ -70,6 +71,7 @@ import { RewardsWorkflowModule } from '../rewards-workflow/rewards-workflow.modu
     MemberVouchersAdminService,
     CustomerPurchaseHistoryService,
     MemberSpendService,
+    CustomerReportsService,
   ],
 })
 export class AdminModule {}

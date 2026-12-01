@@ -32,6 +32,7 @@ import { BentoScheduleDto } from '../bento/dto/bento-subscription.dto';
 import { SalesplayLiveSyncService } from '../salesplay/salesplay-live-sync.service';
 import { SalesplayPullService } from '../salesplay/salesplay-pull.service';
 import { FinanceReportService } from './finance-report.service';
+import { CustomerReportsService } from './customer-reports.service';
 import { MemberSpendService } from './member-spend.service';
 
 @Controller('admin/reports')
@@ -45,7 +46,15 @@ export class AdminReportsController {
     private readonly salesplayLiveSync: SalesplayLiveSyncService,
     private readonly finance: FinanceReportService,
     private readonly memberSpend: MemberSpendService,
+    private readonly customerReports: CustomerReportsService,
   ) {}
+
+  /** How spend is spread, which channels members buy through, and who a campaign can reach. */
+  @Get('customers')
+  @RequirePermissions(P.REPORT_VIEW, P.CUSTOMER_READ)
+  customerReport() {
+    return this.customerReports.report();
+  }
 
   /**
    * Consolidated cross-channel finance overview (POS + online shop + bento):
