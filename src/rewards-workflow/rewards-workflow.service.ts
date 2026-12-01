@@ -12,6 +12,7 @@ import {
 import { randomUUID } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { LoyaltyService } from '../loyalty/loyalty.service';
+import { BirthdayGateService } from './birthday-gate.service';
 import {
   assertBirthdayVoucherUsable,
   isBirthdayCampaign,
@@ -40,6 +41,7 @@ export class RewardsWorkflowService {
     private readonly prisma: PrismaService,
     private readonly loyalty: LoyaltyService,
     private readonly campaignBuilder: CampaignBuilderService,
+    private readonly birthdayGate: BirthdayGateService,
   ) {}
 
   async getMemberWalletAndRewards(customerId: string) {
@@ -417,11 +419,15 @@ export class RewardsWorkflowService {
       if (isBirthdayCampaign(voucher.voucherCampaign)) {
         const member = await tx.customer.findUnique({
           where: { id: input.customerId },
-          select: { birthday: true },
+          select: { birthday: true, createdAt: true },
         });
         assertBirthdayVoucherUsable(
           voucher.voucherCampaign,
-          member?.birthday ?? null,
+          {
+            birthday: member?.birthday ?? null,
+            memberSince: member?.createdAt ?? null,
+          },
+          await this.birthdayGate.getSettings(),
         );
       }
       if (

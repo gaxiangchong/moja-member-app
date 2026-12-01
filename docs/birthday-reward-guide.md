@@ -72,3 +72,50 @@ Steps:
 
 1. Set `BIRTHDAY_REWARD_POINTS=150` in `.env`, restart the backend.
 2. Members with a birthday in the current month are credited 150 points automatically, once per year, when they next open the app.
+
+---
+
+# Birthday voucher — who qualifies (tenure gate)
+
+The points gift above is one thing; a **birthday voucher** from a Birthday
+campaign is the expensive one. Membership is free, so without a gate someone can
+sign up during their birthday month and spend the voucher the same day, then
+never come back.
+
+## The setting
+
+**Vouchers → Voucher campaigns → Birthday eligibility**: *Days as a member
+before a birthday voucher counts.*
+
+- Default **90 days**. Range 0–365; **0 turns the gate off**.
+- Stored in the database (`app_settings`, key `birthday_voucher_gate`), so it is
+  shared by every app instance and survives a restart. No `.env`, no redeploy.
+- Measured from the member's **signup date** to **today** — not to their
+  birthday.
+
+## What it changes
+
+| Where | What happens when the account is too new |
+|---|---|
+| Daily birthday sweep | No voucher is issued at all, so nothing unusable sits in the wallet. The sweep runs daily, so it is issued as soon as the account is old enough and the birthday is still inside the lead-in. |
+| Member app wallet | A birthday voucher that is already there is not listed. |
+| Online checkout | Refused, `BIRTHDAY_TOO_NEW`, with the date the account qualifies. |
+| Counter (ops queue) | Same refusal, so staff cannot override it by hand. |
+| Admin "issue to this member" | Refused, with "They get it automatically once the account is old enough." |
+
+The birthday **window** still applies on top of this: 30 days before the
+birthday until 7 days after, unless the campaign sets its own values.
+
+## Worked example (90 days)
+
+- Signs up 1 Jan, birthday 1 Jun → qualifies 31 Mar, voucher appears ~2 May. **Gets it.**
+- Signs up 1 Jan, birthday 15 Jan → the account is 14 days old inside the
+  window, so **nothing this year**; they get their first one next January.
+
+Tell members this in your own copy ("your birthday treat unlocks after 90 days
+as a member") so a missing first-year voucher does not read as a bug.
+
+## The points gift is not gated
+
+`BIRTHDAY_REWARD_POINTS` is deliberately left alone — points cost little and
+give a new member a reason to come back. Only the voucher is gated.

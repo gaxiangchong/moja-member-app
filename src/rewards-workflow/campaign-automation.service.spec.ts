@@ -1,6 +1,13 @@
 import { Prisma } from '@prisma/client';
 import { CampaignAutomationService } from './campaign-automation.service';
 
+/** A 90-day tenure gate, the shipped default. */
+const gateOf = (minMembershipDays = 90) => ({
+  getSettings: jest.fn().mockResolvedValue({ minMembershipDays }),
+});
+/** Signed up long ago, so the tenure gate never bites. */
+const LONG_STANDING = new Date('2020-01-01T00:00:00Z');
+
 type Campaign = {
   id: string;
   qualifyingMinSpend: number | null;
@@ -27,6 +34,7 @@ function setup(
   const service = new CampaignAutomationService(
     prisma as never,
     builder as never,
+    gateOf() as never,
   );
   return { service, prisma, builder };
 }
@@ -126,7 +134,10 @@ describe('referral purchase voucher', () => {
 
 describe('welcome voucher', () => {
   /** Campaigns keyed by trigger, so each call only sees its own kind. */
-  function setupByTrigger(byTrigger: Record<string, Campaign[]>, status = 'ACTIVE') {
+  function setupByTrigger(
+    byTrigger: Record<string, Campaign[]>,
+    status = 'ACTIVE',
+  ) {
     const ctx = setup([], { referrerStatus: status });
     ctx.prisma.voucherCampaign.findMany.mockImplementation(
       (args: { where: { autoCreditTrigger: string } }) =>
@@ -134,18 +145,31 @@ describe('welcome voucher', () => {
     );
     return ctx;
   }
-  const WELCOME: Campaign = { id: 'welcome', qualifyingMinSpend: null, autoCreditThreshold: null };
-  const EVERYONE: Campaign = { id: 'everyone', qualifyingMinSpend: null, autoCreditThreshold: null };
+  const WELCOME: Campaign = {
+    id: 'welcome',
+    qualifyingMinSpend: null,
+    autoCreditThreshold: null,
+  };
+  const EVERYONE: Campaign = {
+    id: 'everyone',
+    qualifyingMinSpend: null,
+    autoCreditThreshold: null,
+  };
 
   it('is not issued at sign-up', async () => {
-    const { service, builder } = setupByTrigger({ NEW_MEMBER: [WELCOME], ALL_MEMBERS: [EVERYONE] });
+    const { service, builder } = setupByTrigger({
+      NEW_MEMBER: [WELCOME],
+      ALL_MEMBERS: [EVERYONE],
+    });
     await service.runNewMemberTrigger('new-member');
     const issued = builder.issueVoucherToCustomer.mock.calls.map((c) => c[1]);
     expect(issued).toEqual(['everyone']);
   });
 
   it('is issued after the first purchase, and never again', async () => {
-    const { service, prisma, builder } = setupByTrigger({ NEW_MEMBER: [WELCOME] });
+    const { service, prisma, builder } = setupByTrigger({
+      NEW_MEMBER: [WELCOME],
+    });
     await service.runFirstPurchaseTrigger('new-member');
     expect(builder.issueVoucherToCustomer).toHaveBeenCalledWith(
       'new-member',
@@ -163,7 +187,10 @@ describe('welcome voucher', () => {
   });
 
   it('is not issued to a suspended member', async () => {
-    const { service, builder } = setupByTrigger({ NEW_MEMBER: [WELCOME] }, 'SUSPENDED');
+    const { service, builder } = setupByTrigger(
+      { NEW_MEMBER: [WELCOME] },
+      'SUSPENDED',
+    );
     await service.runFirstPurchaseTrigger('new-member');
     expect(builder.issueVoucherToCustomer).not.toHaveBeenCalled();
   });
@@ -191,13 +218,17 @@ describe('birthday voucher timing and duplicates', () => {
   function setup(
     birthday: Date,
     existing: { expiresAt: Date | null; createdAt?: Date }[] = [],
+    member: { memberSince?: Date; gateDays?: number } = {},
   ) {
     const prisma = {
       voucherCampaign: { findMany: jest.fn().mockResolvedValue([CAMPAIGN]) },
       customer: {
-        findUnique: jest
-          .fn()
-          .mockResolvedValue({ id: 'm', status: 'ACTIVE', birthday }),
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'm',
+          status: 'ACTIVE',
+          birthday,
+          createdAt: member.memberSince ?? LONG_STANDING,
+        }),
       },
       voucher: {
         count: jest.fn().mockResolvedValue(0),
@@ -217,6 +248,7 @@ describe('birthday voucher timing and duplicates', () => {
     const service = new CampaignAutomationService(
       prisma as never,
       builder as never,
+      gateOf(member.gateDays) as never,
     );
     return { service, builder };
   }
@@ -233,6 +265,24 @@ describe('birthday voucher timing and duplicates', () => {
       undefined,
       'birthday:2026',
     );
+  });
+
+  it('issues nothing to an account younger than the tenure gate', async () => {
+    // Signed up today, birthday in 30 days: no voucher, not even an unusable one.
+    const { service, builder } = setup(bday(10, 31), [], {
+      memberSince: new Date('2026-10-01T00:00:00Z'),
+    });
+    expect(await service.runBirthdayTrigger('m')).toBe(0);
+    expect(builder.issueVoucherToCustomer).not.toHaveBeenCalled();
+  });
+
+  it('issues to a brand-new account when the admin turns the gate off', async () => {
+    const { service, builder } = setup(bday(10, 31), [], {
+      memberSince: new Date('2026-10-01T00:00:00Z'),
+      gateDays: 0,
+    });
+    expect(await service.runBirthdayTrigger('m')).toBe(1);
+    expect(builder.issueVoucherToCustomer).toHaveBeenCalled();
   });
 
   it('waits while the birthday is still more than 30 days away', async () => {
@@ -306,9 +356,12 @@ describe('changing a birthday', () => {
     const prisma = {
       voucherCampaign: { findMany: jest.fn().mockResolvedValue([CAMPAIGN]) },
       customer: {
-        findUnique: jest
-          .fn()
-          .mockResolvedValue({ id: 'm', status: 'ACTIVE', birthday }),
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'm',
+          status: 'ACTIVE',
+          birthday,
+          createdAt: LONG_STANDING,
+        }),
       },
       voucher: {
         count: jest.fn().mockResolvedValue(0),
@@ -321,6 +374,7 @@ describe('changing a birthday', () => {
     const service = new CampaignAutomationService(
       prisma as never,
       builder as never,
+      gateOf() as never,
     );
     return { service, prisma, builder };
   }

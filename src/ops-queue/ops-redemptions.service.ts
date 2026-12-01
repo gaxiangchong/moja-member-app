@@ -16,6 +16,7 @@ import { AuditService } from '../audit/audit.service';
 import { PhoneNormalizerService } from '../customers/phone-normalizer.service';
 import { LoyaltyService } from '../loyalty/loyalty.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { BirthdayGateService } from '../rewards-workflow/birthday-gate.service';
 import { CampaignBuilderService } from '../rewards-workflow/campaign-builder.service';
 import {
   assertBirthdayVoucherUsable,
@@ -107,6 +108,7 @@ export class OpsRedemptionsService {
     private readonly campaigns: CampaignBuilderService,
     private readonly phoneNormalizer: PhoneNormalizerService,
     private readonly audit: AuditService,
+    private readonly birthdayGate: BirthdayGateService,
   ) {}
 
   /** Redeeming and undoing both need a real, active staff member on record. */
@@ -584,7 +586,7 @@ export class OpsRedemptionsService {
     }
     const customer = await this.prisma.customer.findUnique({
       where: { phoneE164 },
-      select: { id: true, status: true, birthday: true },
+      select: { id: true, status: true, birthday: true, createdAt: true },
     });
     if (!customer) {
       throw new NotFoundException({
@@ -604,6 +606,7 @@ export class OpsRedemptionsService {
   async listMemberVouchers(dto: OpsMemberVouchersDto) {
     const customer = await this.customerForPhone(dto.phone);
     const now = new Date();
+    const birthdayGate = await this.birthdayGate.getSettings();
     const [campaignVouchers, seriesVouchers] = await Promise.all([
       this.prisma.voucher.findMany({
         where: {
@@ -634,7 +637,13 @@ export class OpsRedemptionsService {
 
     const campaign = campaignVouchers
       .filter(
-        (v) => !birthdayVoucherBlock(v.voucherCampaign, customer.birthday, now),
+        (v) =>
+          !birthdayVoucherBlock(
+            v.voucherCampaign,
+            { birthday: customer.birthday, memberSince: customer.createdAt },
+            birthdayGate,
+            now,
+          ),
       )
       .map((v) => {
         const c = v.voucherCampaign;
@@ -741,7 +750,12 @@ export class OpsRedemptionsService {
         include: { voucherCampaign: true },
       });
       if (!row) throw notFound();
-      assertBirthdayVoucherUsable(row.voucherCampaign, customer.birthday, now);
+      assertBirthdayVoucherUsable(
+        row.voucherCampaign,
+        { birthday: customer.birthday, memberSince: customer.createdAt },
+        await this.birthdayGate.getSettings(),
+        now,
+      );
       if (row.expiresAt && row.expiresAt <= now) {
         throw notUsable('This voucher has expired.');
       }

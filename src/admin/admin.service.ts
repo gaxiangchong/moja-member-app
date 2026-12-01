@@ -38,6 +38,7 @@ const VOUCHER_IMAGE_MAX_BYTES = 3 * 1024 * 1024;
 import { auditActorBase } from '../admin-auth/audit-context.util';
 import { daysUntilBirthdayUtc } from '../common/birthday.util';
 import { assertBirthdayVoucherUsable } from '../rewards-workflow/birthday-voucher.rule';
+import { BirthdayGateService } from '../rewards-workflow/birthday-gate.service';
 import { AdminAuthService } from '../admin-auth/admin-auth.service';
 import { P, hasPermission } from '../admin-auth/permissions';
 import type { AdminAuthState } from '../admin-auth/types/admin-auth.types';
@@ -301,6 +302,7 @@ export class AdminService {
     private readonly paymentsSettings: PaymentsSettingsService,
     private readonly customers: CustomersService,
     private readonly adminAuth: AdminAuthService,
+    private readonly birthdayGate: BirthdayGateService,
   ) {}
 
   /** Configured sales reporting cutoff (UTC midnight) or null when unset. */
@@ -1077,7 +1079,8 @@ export class AdminService {
   ) {
     const take = Math.min(Math.max(limit, 1), 500);
     const where: Prisma.LoyaltyLedgerEntryWhereInput = {};
-    if (filters.customerId?.trim()) where.customerId = filters.customerId.trim();
+    if (filters.customerId?.trim())
+      where.customerId = filters.customerId.trim();
     const digits = (filters.search ?? '').replace(/\D/g, '');
     if (digits) where.customer = { phoneE164: { contains: digits } };
     if (filters.reason?.trim()) {
@@ -1984,7 +1987,7 @@ export class AdminService {
       where: { id: voucherId, customerId },
       include: {
         voucherCampaign: true,
-        customer: { select: { birthday: true } },
+        customer: { select: { birthday: true, createdAt: true } },
       },
     });
     if (!row) {
@@ -1994,8 +1997,16 @@ export class AdminService {
       });
     }
     // Same rule as online checkout: a birthday voucher is only for the stretch
-    // around the member's birthday, whoever is redeeming it.
-    assertBirthdayVoucherUsable(row.voucherCampaign, row.customer.birthday);
+    // around the member's birthday, and only once the account is old enough,
+    // whoever is redeeming it.
+    assertBirthdayVoucherUsable(
+      row.voucherCampaign,
+      {
+        birthday: row.customer.birthday,
+        memberSince: row.customer.createdAt,
+      },
+      await this.birthdayGate.getSettings(),
+    );
     if (
       row.status === VoucherLifecycleStatus.USED ||
       row.status === VoucherLifecycleStatus.VOID ||

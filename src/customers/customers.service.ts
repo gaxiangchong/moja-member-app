@@ -41,7 +41,10 @@ import { OrderNotificationService } from '../notifications/order-notification.se
 import {
   birthdayVoucherBlock,
   isBirthdayCampaign,
+  type BirthdayMember,
 } from '../rewards-workflow/birthday-voucher.rule';
+import { NO_BIRTHDAY_GATE } from '../rewards-workflow/birthday-gate';
+import { BirthdayGateService } from '../rewards-workflow/birthday-gate.service';
 import { CampaignAutomationService } from '../rewards-workflow/campaign-automation.service';
 import type { SubmitMemberOrderDto } from './dto/submit-member-order.dto';
 import { purchasePoints, tierForPoints } from '../loyalty/member-tier';
@@ -98,7 +101,7 @@ function fulfillmentSummaryLinesFromJson(
 
 /**
  * Collapse a new-model voucher lifecycle status into the simple status string
- * the member app's voucher tabs understand (ACTIVE / USED / EXPIRED / VOID).
+ * the member app's voucher tabs understand (ACTIVE / USED / VOID).
  * A LOCKED voucher (held by an in-progress checkout) is shown as ACTIVE.
  */
 function mapNewVoucherStatus(status: string): string {
@@ -108,6 +111,26 @@ function mapNewVoucherStatus(status: string): string {
     default:
       return status;
   }
+}
+
+/**
+ * True when a voucher is past its expiry date and so can never be used again.
+ * Nothing sweeps the `status` column to EXPIRED, so a voucher that has run
+ * out is still stored as ACTIVE / ISSUED / LOCKED: the date is what decides.
+ *
+ * The member app does not list expired vouchers at all, so these are dropped
+ * from the wallet payload. A voucher the member already spent is kept whatever
+ * its date says, otherwise clearing out the expired ones would also wipe their
+ * redemption history from the "Used" tab.
+ */
+function isExpiredVoucher(v: {
+  status: string;
+  expiresAt: Date | null;
+}): boolean {
+  const status = String(v.status || '').toUpperCase();
+  if (status === 'EXPIRED') return true;
+  if (status === 'USED' || status === 'REDEEMED') return false;
+  return !!v.expiresAt && v.expiresAt.getTime() <= Date.now();
 }
 
 type CampaignDiscountShape = {
@@ -177,7 +200,22 @@ export class CustomersService {
     private readonly memberOrdersSettings: MemberOrdersSettingsService,
     private readonly deliverySettings: DeliverySettingsService,
     private readonly earlyOrderDiscount: EarlyOrderDiscountService,
+    private readonly birthdayGate: BirthdayGateService,
   ) {}
+
+  /** What the birthday voucher rule needs about a member. */
+  private async birthdayMemberFacts(
+    customerId: string,
+  ): Promise<BirthdayMember> {
+    const row = await this.prisma.customer.findUnique({
+      where: { id: customerId },
+      select: { birthday: true, createdAt: true },
+    });
+    return {
+      birthday: row?.birthday ?? null,
+      memberSince: row?.createdAt ?? null,
+    };
+  }
 
   /**
    * Earn rate (points per unit of currency spent). Unified across channels —
@@ -802,18 +840,18 @@ export class CustomersService {
       };
     };
 
-    // Birthday vouchers are judged on the member's birthday today (the same rule
-    // checkout applies), so the wallet can say why one isn't usable yet.
-    const memberBirthday = newVouchers.some((v) =>
+    // Birthday vouchers are judged on the member's birthday today and on how
+    // long the account has existed (the same rules checkout applies), so the
+    // wallet can say why one isn't usable yet.
+    const hasBirthdayVoucher = newVouchers.some((v) =>
       isBirthdayCampaign(v.voucherCampaign),
-    )
-      ? ((
-          await this.prisma.customer.findUnique({
-            where: { id: customerId },
-            select: { birthday: true },
-          })
-        )?.birthday ?? null)
-      : null;
+    );
+    const birthdayMember: BirthdayMember = hasBirthdayVoucher
+      ? await this.birthdayMemberFacts(customerId)
+      : { birthday: null, memberSince: null };
+    const birthdayGate = hasBirthdayVoucher
+      ? await this.birthdayGate.getSettings()
+      : NO_BIRTHDAY_GATE;
 
     const redemptions = [
       ...redeemedOrders.map((o) => ({
@@ -866,17 +904,22 @@ export class CustomersService {
       },
       redemptions,
       vouchers: [
-        ...vouchers.map((v) => ({
-          id: v.id,
-          status: v.status as string,
-          issuedAt: v.issuedAt,
-          expiresAt: v.expiresAt,
-          definition: {
-            ...v.definition,
-            ...withDiscount(v.definition.id),
-          },
-        })),
+        // Expired vouchers are left out entirely: the member app has no place
+        // for them, and one still listed reads as usable.
+        ...vouchers
+          .filter((v) => !isExpiredVoucher(v))
+          .map((v) => ({
+            id: v.id,
+            status: v.status as string,
+            issuedAt: v.issuedAt,
+            expiresAt: v.expiresAt,
+            definition: {
+              ...v.definition,
+              ...withDiscount(v.definition.id),
+            },
+          })),
         ...newVouchers
+          .filter((v) => !isExpiredVoucher(v))
           // A birthday voucher only exists for the member while their birthday
           // is in the window, so it is not listed outside it. It is not lost: it
           // comes back when the window opens, and checkout enforces the same rule.
@@ -884,7 +927,11 @@ export class CustomersService {
             (v) =>
               !(
                 v.status === 'ACTIVE' &&
-                birthdayVoucherBlock(v.voucherCampaign, memberBirthday)
+                birthdayVoucherBlock(
+                  v.voucherCampaign,
+                  birthdayMember,
+                  birthdayGate,
+                )
               ),
           )
           .map((v) => {

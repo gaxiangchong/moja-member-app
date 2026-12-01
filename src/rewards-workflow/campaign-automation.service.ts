@@ -5,7 +5,11 @@ import { shopCalendarYmd } from '../bento/bento-shop-date.util';
 import { birthdayVoucherExpiry, nextBirthday } from '../common/birthday.util';
 import { NON_REVENUE_ORDER_STATUSES } from '../orders/order-status';
 import { PrismaService } from '../prisma/prisma.service';
-import { birthdayCampaignWindow } from './birthday-voucher.rule';
+import { BirthdayGateService } from './birthday-gate.service';
+import {
+  birthdayCampaignWindow,
+  membershipTenureBlock,
+} from './birthday-voucher.rule';
 import { CampaignBuilderService } from './campaign-builder.service';
 
 const NEW_MEMBER = 'NEW_MEMBER';
@@ -57,6 +61,7 @@ export class CampaignAutomationService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly campaigns: CampaignBuilderService,
+    private readonly birthdayGate: BirthdayGateService,
   ) {}
 
   // ---------------------------------------------------------------------
@@ -138,7 +143,7 @@ export class CampaignAutomationService {
     if (campaigns.length === 0) return 0;
     const member = await this.prisma.customer.findUnique({
       where: { id: customerId },
-      select: { id: true, status: true, birthday: true },
+      select: { id: true, status: true, birthday: true, createdAt: true },
     });
     if (!member?.birthday || member.status !== CustomerStatus.ACTIVE) return 0;
     return this.issueBirthdayVouchers(campaigns, [member], [member.id]);
@@ -159,9 +164,15 @@ export class CampaignAutomationService {
     });
     if (!member || member.status === CustomerStatus.SUSPENDED) return;
     for (const campaign of await this.activeCampaigns(NEW_MEMBER)) {
-      await this.issueOne(campaign, customerId, 'auto_first_purchase', 'welcome', {
-        oncePerCampaign: true,
-      });
+      await this.issueOne(
+        campaign,
+        customerId,
+        'auto_first_purchase',
+        'welcome',
+        {
+          oncePerCampaign: true,
+        },
+      );
     }
   }
 
@@ -324,7 +335,7 @@ export class CampaignAutomationService {
     if (campaigns.length === 0) return 0;
     const members = await this.prisma.customer.findMany({
       where: { status: CustomerStatus.ACTIVE, birthday: { not: null } },
-      select: { id: true, birthday: true },
+      select: { id: true, birthday: true, createdAt: true },
     });
     return this.issueBirthdayVouchers(campaigns, members);
   }
@@ -337,10 +348,14 @@ export class CampaignAutomationService {
    */
   private async issueBirthdayVouchers(
     campaigns: VoucherCampaign[],
-    members: { id: string; birthday: Date | null }[],
+    members: { id: string; birthday: Date | null; createdAt: Date }[],
     onlyMemberIds?: string[],
   ): Promise<number> {
     let issued = 0;
+    // An account too new for a birthday voucher is not issued one at all, so
+    // no unusable voucher sits in the wallet. The sweep runs daily, so it is
+    // issued as soon as the account is old enough and still inside the lead-in.
+    const gate = await this.birthdayGate.getSettings();
     for (const campaign of campaigns) {
       if (!(await this.hasCapacity(campaign))) continue;
       const { leadDays } = birthdayCampaignWindow(campaign);
@@ -354,6 +369,7 @@ export class CampaignAutomationService {
       const lastVoucher = await this.latestVoucher(campaign.id, onlyMemberIds);
       for (const member of members) {
         if (!member.birthday) continue;
+        if (membershipTenureBlock(member.createdAt, gate)) continue;
         const next = nextBirthday(member.birthday);
         if (next.daysUntil > leadDays) continue;
         const key = `birthday:${next.year}`;

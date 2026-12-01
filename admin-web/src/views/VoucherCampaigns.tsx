@@ -20,6 +20,7 @@ import {
   type VoucherLifecycleStatus,
 } from '../api';
 import { CustomerSearch } from '../components/CustomerSearch';
+import { BirthdayGatePanel } from './BirthdayGatePanel';
 
 const TRIGGER_LABELS: Record<AutoCreditTrigger | '', string> = {
   '': 'None — issue manually only',
@@ -526,6 +527,8 @@ export function VoucherCampaigns() {
         </div>
         {runResult ? <p className="viewMuted" style={{ margin: '8px 0 0' }}>{runResult}</p> : null}
       </section>
+
+      <BirthdayGatePanel />
 
       {loading ? <p className="viewMuted">Loading…</p> : null}
       {error ? <p className="viewError">{error}</p> : null}

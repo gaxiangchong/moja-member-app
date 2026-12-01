@@ -42,6 +42,8 @@ function setup(
         id: 'm1',
         status: opts.status ?? 'ACTIVE',
         birthday: null,
+        // Long-standing member: the birthday tenure gate never bites here.
+        createdAt: new Date('2020-01-01T00:00:00Z'),
       }),
     },
     voucher: {
@@ -55,12 +57,16 @@ function setup(
   };
   const phone = { normalizeToE164: jest.fn().mockReturnValue('+60109531593') };
   const audit = { log: jest.fn().mockResolvedValue(undefined) };
+  const birthdayGate = {
+    getSettings: jest.fn().mockResolvedValue({ minMembershipDays: 90 }),
+  };
   const service = new OpsRedemptionsService(
     prisma as never,
     {} as never,
     {} as never,
     phone as never,
     audit as never,
+    birthdayGate as never,
   );
   return { service, prisma, audit };
 }

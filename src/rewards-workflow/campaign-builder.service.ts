@@ -11,6 +11,7 @@ import {
 } from '@prisma/client';
 import { randomBytes } from 'crypto';
 import { birthdayVoucherExpiry } from '../common/birthday.util';
+import { BirthdayGateService } from './birthday-gate.service';
 import {
   birthdayCampaignWindow,
   birthdayVoucherBlock,
@@ -112,7 +113,10 @@ const TEMPLATE_PRESETS: Record<CampaignTemplate, TemplatePreset> = {
 
 @Injectable()
 export class CampaignBuilderService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly birthdayGate: BirthdayGateService,
+  ) {}
 
   getTemplatePresets() {
     return Object.entries(TEMPLATE_PRESETS).map(([key, preset]) => ({
@@ -124,7 +128,8 @@ export class CampaignBuilderService {
   async createFromTemplate(dto: CreateCampaignFromTemplateDto) {
     const preset = TEMPLATE_PRESETS[dto.template];
     const codePrefix = preset.codePrefix;
-    const campaignCode = `${codePrefix}-${this.generateShortId()}`.toUpperCase();
+    const campaignCode =
+      `${codePrefix}-${this.generateShortId()}`.toUpperCase();
 
     const existingCode = await this.prisma.voucherCampaign.findUnique({
       where: { code: campaignCode },
@@ -310,9 +315,7 @@ export class CampaignBuilderService {
         ...(dto.startsAt !== undefined
           ? { startsAt: new Date(dto.startsAt) }
           : {}),
-        ...(dto.endsAt !== undefined
-          ? { endsAt: new Date(dto.endsAt) }
-          : {}),
+        ...(dto.endsAt !== undefined ? { endsAt: new Date(dto.endsAt) } : {}),
         ...(dto.voucherValidDays !== undefined
           ? { voucherValidDays: dto.voucherValidDays }
           : {}),
@@ -406,14 +409,20 @@ export class CampaignBuilderService {
     // sweep (and saving a birthday) issues it at the right time instead. An
     // explicit expiry from an admin is a deliberate override.
     if (isBirthday && !expiresAt) {
-      const block = birthdayVoucherBlock(campaign, customer.birthday);
+      const block = birthdayVoucherBlock(
+        campaign,
+        { birthday: customer.birthday, memberSince: customer.createdAt },
+        await this.birthdayGate.getSettings(),
+      );
       if (block) {
         throw new BadRequestException({
           code: block.code,
           message:
             block.code === 'BIRTHDAY_NOT_SET'
               ? 'Not issued: no birthday on file. They get it automatically once they add one.'
-              : `Not issued: birthday is more than ${birthdayCampaignWindow(campaign).leadDays} days away. They get it automatically when it is close.`,
+              : block.code === 'BIRTHDAY_TOO_NEW'
+                ? `Not issued: ${block.message} They get it automatically once the account is old enough.`
+                : `Not issued: birthday is more than ${birthdayCampaignWindow(campaign).leadDays} days away. They get it automatically when it is close.`,
         });
       }
     }
@@ -544,9 +553,7 @@ export class CampaignBuilderService {
       walletCreditRM: campaign.walletCreditAmount
         ? campaign.walletCreditAmount / 100
         : null,
-      stats: Object.fromEntries(
-        stats.map((s) => [s.status, s._count]),
-      ),
+      stats: Object.fromEntries(stats.map((s) => [s.status, s._count])),
     };
   }
 
@@ -646,9 +653,7 @@ export class CampaignBuilderService {
       }),
     ]);
     const have = new Set(alreadyIssued.map((v) => v.customerId));
-    const targetIds = customers
-      .map((c) => c.id)
-      .filter((id) => !have.has(id));
+    const targetIds = customers.map((c) => c.id).filter((id) => !have.has(id));
 
     const result = await this.bulkIssueToSegment(
       campaignId,
@@ -783,7 +788,9 @@ export class CampaignBuilderService {
         { code: { contains: search, mode: 'insensitive' } },
         { name: { contains: search, mode: 'insensitive' } },
         { customer: { phoneE164: { contains: search } } },
-        { customer: { displayName: { contains: search, mode: 'insensitive' } } },
+        {
+          customer: { displayName: { contains: search, mode: 'insensitive' } },
+        },
       ];
     }
 

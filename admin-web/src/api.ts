@@ -1561,6 +1561,32 @@ export async function runVoucherAutomationNow(): Promise<{ birthday: number; win
   return parseCatalogResponse<{ birthday: number; winback: number; allMembers: number }>(res);
 }
 
+/** How long someone must have been a member before a birthday voucher counts. */
+export type BirthdayGateSettings = {
+  /** Days the account must exist. 0 = no gate. */
+  minMembershipDays: number;
+};
+
+export async function fetchBirthdayGateSettings(): Promise<BirthdayGateSettings> {
+  const res = await authorizedFetch('/admin/campaigns/birthday-gate');
+  const data = await parseJson<BirthdayGateSettings & { message?: string | string[] }>(res);
+  if (!res.ok) throw new Error(extractMessage(data, res));
+  return data;
+}
+
+export async function updateBirthdayGateSettings(
+  settings: BirthdayGateSettings,
+): Promise<BirthdayGateSettings> {
+  const res = await authorizedFetch('/admin/campaigns/birthday-gate', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(settings),
+  });
+  const data = await parseJson<BirthdayGateSettings & { message?: string | string[] }>(res);
+  if (!res.ok) throw new Error(extractMessage(data, res));
+  return data;
+}
+
 export async function revokeCampaignVoucher(voucherId: string, reason?: string): Promise<void> {
   const res = await authorizedFetch(`/admin/campaigns/vouchers/${encodeURIComponent(voucherId)}/revoke`, {
     method: 'POST',
