@@ -1573,8 +1573,10 @@ export class CustomersService {
    * Marks a pending shop order as placed, increments lifetime spend, and
    * credits loyalty points to the universal `loyalty_wallets` ledger — the
    * same place SalesPlay POS receipts write to. All work is atomic in one
-   * transaction. Idempotency is guarded by the `pending_payment → placed`
-   * status transition: subsequent calls return early without re-awarding.
+   * transaction. Idempotency is guarded by claiming the `pending_payment →
+   * placed` transition with a conditional update: whichever call wins it does
+   * the crediting, and every later or concurrent call returns early without
+   * re-awarding.
    */
   async finalizeShopOrderAfterPayment(orderId: string): Promise<void> {
     const pointsPerRm = this.loyaltyPointsPerCurrencyUnit();
@@ -1599,6 +1601,20 @@ export class CustomersService {
       if (order.status !== ORDER_STATUS.PENDING_PAYMENT) {
         return;
       }
+      // Claim the order before crediting anything: the status flip itself is
+      // the guard, not the read above it. Reading the status and then writing
+      // leaves a gap two callers can both pass through — Postgres takes no
+      // lock on a plain read — and both would then credit the same purchase.
+      // An UPDATE re-checks its WHERE against the committed row, so of two
+      // callers racing for one order exactly one claims it and the other
+      // matches nothing and leaves.
+      const claimed = await tx.customerOrder.updateMany({
+        where: { id: orderId, status: ORDER_STATUS.PENDING_PAYMENT },
+        data: { status: ORDER_STATUS.PLACED },
+      });
+      if (claimed.count === 0) {
+        return;
+      }
       finalized = true;
       finalizedCustomerId = order.customerId;
       finalizedTotalCents = order.totalCents;
@@ -1608,10 +1624,6 @@ export class CustomersService {
         variantLabel: l.variantLabel,
         qty: l.qty,
       }));
-      await tx.customerOrder.update({
-        where: { id: orderId },
-        data: { status: ORDER_STATUS.PLACED },
-      });
       // The stock was already reserved when the order was created, so paying
       // converts that reservation into a real consumption: both `qty` and
       // `reserved_qty` come down. Same transaction as the status flip, so a
