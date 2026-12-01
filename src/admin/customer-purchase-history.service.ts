@@ -4,6 +4,7 @@ import { TIER_POINTS_MULTIPLIER } from '../loyalty/member-tier';
 import { ORDER_STATUS } from '../orders/order-status';
 import { PrismaService } from '../prisma/prisma.service';
 import { parseReceipt } from '../salesplay/salesplay-receipt.parser';
+import { SPEND_ORDER_STATUSES } from '../orders/member-spend';
 
 /**
  * How a purchase's points line up with what the earn rule says it should get.
@@ -13,7 +14,12 @@ import { parseReceipt } from '../salesplay/salesplay-receipt.parser';
  *  - reversed    points were awarded and then fully reversed by an admin
  *  - not_eligible the earn rule does not award points (see `note`)
  */
-export type PointsCheck = 'ok' | 'missing' | 'mismatch' | 'reversed' | 'not_eligible';
+export type PointsCheck =
+  | 'ok'
+  | 'missing'
+  | 'mismatch'
+  | 'reversed'
+  | 'not_eligible';
 
 export type PurchaseHistoryItem = {
   channel: 'in_store' | 'online';
@@ -55,10 +61,15 @@ export type PurchaseHistory = {
 };
 
 /** Points the earn rule can produce for this spend, one per tier. */
-export function allowedPurchasePoints(amountCents: number, pointsPerRm: number): number[] {
+export function allowedPurchasePoints(
+  amountCents: number,
+  pointsPerRm: number,
+): number[] {
   const rm = Math.floor(amountCents / 100);
   if (rm <= 0 || !(pointsPerRm > 0)) return [0];
-  return Object.values(TIER_POINTS_MULTIPLIER).map((m) => Math.floor(rm * pointsPerRm * m));
+  return Object.values(TIER_POINTS_MULTIPLIER).map((m) =>
+    Math.floor(rm * pointsPerRm * m),
+  );
 }
 
 export function classifyPurchasePoints(input: {
@@ -68,10 +79,14 @@ export function classifyPurchasePoints(input: {
   pointsEarned: number;
   pointsReversed: number;
 }): PointsCheck {
-  if (input.pointsEarned > 0 && input.pointsEarned + input.pointsReversed <= 0) {
+  if (
+    input.pointsEarned > 0 &&
+    input.pointsEarned + input.pointsReversed <= 0
+  ) {
     return 'reversed';
   }
-  if (!input.eligible) return input.pointsEarned > 0 ? 'mismatch' : 'not_eligible';
+  if (!input.eligible)
+    return input.pointsEarned > 0 ? 'mismatch' : 'not_eligible';
   if (input.pointsEarned <= 0) {
     return allowedPurchasePoints(input.amountCents, input.pointsPerRm)[0] > 0
       ? 'missing'
@@ -87,13 +102,11 @@ export function classifyPurchasePoints(input: {
 /** Ledger reasons written by the two purchase earn paths. */
 const PURCHASE_EARN_REASONS = ['shop_order_purchase', 'salesplay_purchase'];
 
-/** Statuses an online order only reaches once it has been paid. */
-const PAID_ORDER_STATUSES: string[] = [
-  ORDER_STATUS.PLACED,
-  ORDER_STATUS.PREPARING,
-  ORDER_STATUS.READY,
-  ORDER_STATUS.COMPLETED,
-];
+/**
+ * Statuses an online order only reaches once it has been paid. Shared with the
+ * lifetime-spend totals so the customers list and this panel always agree.
+ */
+const PAID_ORDER_STATUSES: string[] = SPEND_ORDER_STATUSES;
 
 /**
  * A member's in-store (SalesPlay) and online purchases side by side with the
@@ -122,7 +135,10 @@ export class CustomerPurchaseHistoryService {
       select: { id: true },
     });
     if (!customer) {
-      throw new NotFoundException({ code: 'CUSTOMER_NOT_FOUND', message: 'Member not found' });
+      throw new NotFoundException({
+        code: 'CUSTOMER_NOT_FOUND',
+        message: 'Member not found',
+      });
     }
 
     const [receipts, orders, ledgerTotals] = await Promise.all([
@@ -159,14 +175,20 @@ export class CustomerPurchaseHistoryService {
     });
     const reversals = linked.length
       ? await this.prisma.loyaltyLedgerEntry.findMany({
-          where: { referenceType: 'reversal', referenceId: { in: linked.map((e) => e.id) } },
+          where: {
+            referenceType: 'reversal',
+            referenceId: { in: linked.map((e) => e.id) },
+          },
           select: { referenceId: true, deltaPoints: true },
         })
       : [];
     const reversalByEntry = new Map<string, number>();
     for (const r of reversals) {
       if (!r.referenceId) continue;
-      reversalByEntry.set(r.referenceId, (reversalByEntry.get(r.referenceId) ?? 0) + r.deltaPoints);
+      reversalByEntry.set(
+        r.referenceId,
+        (reversalByEntry.get(r.referenceId) ?? 0) + r.deltaPoints,
+      );
     }
     const pointsFor = (purchaseId: string) => {
       let earned = 0;
@@ -191,7 +213,9 @@ export class CustomerPurchaseHistoryService {
       (
         await this.prisma.posCreditNote.findMany({
           where: {
-            salesplayReceiptId: { in: receipts.map((r) => r.salesplayReceiptId) },
+            salesplayReceiptId: {
+              in: receipts.map((r) => r.salesplayReceiptId),
+            },
           },
           select: { salesplayReceiptId: true },
         })
@@ -206,9 +230,13 @@ export class CustomerPurchaseHistoryService {
     for (const r of receipts) {
       const parsed = parseReceipt(r.rawPayload);
       let note: string | null = null;
-      if (r.originOnlineOrderId) note = 'Settles an online order — points were given on that order';
+      if (r.originOnlineOrderId)
+        note = 'Settles an online order — points were given on that order';
       else if (parsed?.isDeleted) note = 'Deleted in SalesPlay';
-      else if (parsed?.receiptType && parsed.receiptType.toUpperCase() !== 'SALE') {
+      else if (
+        parsed?.receiptType &&
+        parsed.receiptType.toUpperCase() !== 'SALE'
+      ) {
         note = `${parsed.receiptType} receipt`;
       }
       if (note === null) countedSales.add(r.id);
@@ -227,7 +255,11 @@ export class CustomerPurchaseHistoryService {
         reference: r.receiptNumber ?? r.salesplayReceiptId,
         occurredAt: (r.soldAt ?? r.businessDate).toISOString(),
         amountCents: r.netCents,
-        items: r.lines.map((l) => ({ name: l.name, qty: l.qty, lineTotalCents: l.lineTotalCents })),
+        items: r.lines.map((l) => ({
+          name: l.name,
+          qty: l.qty,
+          lineTotalCents: l.lineTotalCents,
+        })),
         pointsEarned: p.earned,
         pointsRedeemed: p.redeemed,
         pointsReversed: p.reversed,
@@ -282,7 +314,10 @@ export class CustomerPurchaseHistoryService {
       ledgerTotals
         .filter((g) => types.includes(g.referenceType))
         .reduce((s, g) => s + (g._sum.deltaPoints ?? 0), 0);
-    const balance = ledgerTotals.reduce((s, g) => s + (g._sum.deltaPoints ?? 0), 0);
+    const balance = ledgerTotals.reduce(
+      (s, g) => s + (g._sum.deltaPoints ?? 0),
+      0,
+    );
     // Purchase references carry both earns and checkout redemptions; the
     // earn reasons tell them apart.
     const purchaseRefTotal = sumOf(['pos_receipt', 'customer_order']);
@@ -295,7 +330,8 @@ export class CustomerPurchaseHistoryService {
       _sum: { deltaPoints: true },
     });
     const purchaseEarn = allPurchaseEntries._sum.deltaPoints ?? 0;
-    const redemptions = purchaseRefTotal - purchaseEarn + sumOf(['points_redeem']);
+    const redemptions =
+      purchaseRefTotal - purchaseEarn + sumOf(['points_redeem']);
     const reversalsTotal = sumOf(['reversal']);
 
     return {

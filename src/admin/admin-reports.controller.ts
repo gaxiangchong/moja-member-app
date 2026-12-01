@@ -32,6 +32,7 @@ import { BentoScheduleDto } from '../bento/dto/bento-subscription.dto';
 import { SalesplayLiveSyncService } from '../salesplay/salesplay-live-sync.service';
 import { SalesplayPullService } from '../salesplay/salesplay-pull.service';
 import { FinanceReportService } from './finance-report.service';
+import { MemberSpendService } from './member-spend.service';
 
 @Controller('admin/reports')
 @UseGuards(AdminAuthGuard, AdminPermissionsGuard)
@@ -43,6 +44,7 @@ export class AdminReportsController {
     private readonly salesplayPull: SalesplayPullService,
     private readonly salesplayLiveSync: SalesplayLiveSyncService,
     private readonly finance: FinanceReportService,
+    private readonly memberSpend: MemberSpendService,
   ) {}
 
   /**
@@ -121,6 +123,23 @@ export class AdminReportsController {
   @RequirePermissions(P.REPORT_VIEW, P.LOYALTY_ADJUST)
   relinkReceipts() {
     return this.salesplayPull.relinkUnmatchedReceipts(false);
+  }
+
+  /**
+   * Preview repairing members' lifetime spend: how many stored totals disagree
+   * with the orders and receipts behind them, and by how much. Changes nothing.
+   */
+  @Get('member-spend/recalc')
+  @RequirePermissions(P.REPORT_VIEW)
+  previewMemberSpendRecalc() {
+    return this.memberSpend.recalculate(true);
+  }
+
+  /** Writes each member's lifetime spend back to what they actually spent. */
+  @Post('member-spend/recalc')
+  @RequirePermissions(P.REPORT_VIEW, P.CUSTOMER_WRITE_PROFILE)
+  recalcMemberSpend() {
+    return this.memberSpend.recalculate(false);
   }
 
   @Get('dashboard')

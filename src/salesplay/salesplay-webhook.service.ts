@@ -16,6 +16,7 @@ import {
   type ParsedCreditNote,
   type ParsedReceipt,
 } from './salesplay-receipt.parser';
+import { receiptCountsAsSpend } from '../orders/member-spend';
 import { phoneCandidates } from './salesplay-customer-match';
 import { CampaignAutomationService } from '../rewards-workflow/campaign-automation.service';
 
@@ -283,9 +284,32 @@ export class SalesplayWebhookService {
       customerId,
       originOnlineOrderId,
     );
+    await this.recordInStoreSpend(parsed, customerId, originOnlineOrderId);
     this.afterMemberPurchase(parsed, customerId, originOnlineOrderId);
     await this.maybeDecrementStock(parsed, originOnlineOrderId);
     return true;
+  }
+
+  /**
+   * An in-store sale adds to what the member has spent with us. Kept on the
+   * same counter the online checkout writes to, so the customers list, its
+   * Spent sort and filter, and the member panel all read one number instead of
+   * an online-only one. Receipts are ingested once (this runs only after a
+   * successful create), so the increment cannot be applied twice.
+   */
+  private async recordInStoreSpend(
+    parsed: ParsedReceipt,
+    customerId: string | null,
+    originOnlineOrderId: string | null,
+  ): Promise<void> {
+    if (!customerId) return;
+    if (!receiptCountsAsSpend(parsed, originOnlineOrderId)) return;
+    if (parsed.netCents <= 0) return;
+    await this.prisma.storedWallet.upsert({
+      where: { customerId },
+      create: { customerId, lifetimeSpentCents: parsed.netCents },
+      update: { lifetimeSpentCents: { increment: parsed.netCents } },
+    });
   }
 
   /**
@@ -306,13 +330,15 @@ export class SalesplayWebhookService {
     ) {
       return;
     }
-    void this.campaignAutomation.runFirstPurchaseTrigger(customerId).catch((err) =>
-      this.logger.error(
-        `First-purchase (welcome) trigger failed for receipt ${parsed.salesplayReceiptId}: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      ),
-    );
+    void this.campaignAutomation
+      .runFirstPurchaseTrigger(customerId)
+      .catch((err) =>
+        this.logger.error(
+          `First-purchase (welcome) trigger failed for receipt ${parsed.salesplayReceiptId}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        ),
+      );
   }
 
   /**
@@ -639,7 +665,11 @@ export class SalesplayWebhookService {
     });
     if (!byPhone) return null;
 
-    if (opts.learn && hints.salesplayCustomerId && !byPhone.salesplayCustomerId) {
+    if (
+      opts.learn &&
+      hints.salesplayCustomerId &&
+      !byPhone.salesplayCustomerId
+    ) {
       await this.prisma.customer
         .update({
           where: { id: byPhone.id },
@@ -674,7 +704,10 @@ export class SalesplayWebhookService {
       stillUnmatched: 0,
       unmatchedExamples: [],
     };
-    const unknown = new Map<string, { hint: string; receipts: number; lastReceipt: string }>();
+    const unknown = new Map<
+      string,
+      { hint: string; receipts: number; lastReceipt: string }
+    >();
 
     let cursor: string | undefined;
     for (;;) {
@@ -687,7 +720,12 @@ export class SalesplayWebhookService {
         orderBy: { id: 'asc' },
         take: 200,
         ...(cursor ? { skip: 1, cursor: { id: cursor } } : {}),
-        select: { id: true, rawPayload: true, receiptNumber: true, salesplayReceiptId: true },
+        select: {
+          id: true,
+          rawPayload: true,
+          receiptNumber: true,
+          salesplayReceiptId: true,
+        },
       });
       if (batch.length === 0) break;
       cursor = batch[batch.length - 1].id;
@@ -701,11 +739,19 @@ export class SalesplayWebhookService {
           report.noCustomerOnReceipt++;
           continue;
         }
-        const customerId = await this.matchCustomerId(hints, { learn: !opts.dryRun });
+        const customerId = await this.matchCustomerId(hints, {
+          learn: !opts.dryRun,
+        });
         if (!customerId) {
           report.stillUnmatched++;
-          const key = [hints.salesplayCustomerId, hints.phone].filter(Boolean).join(' / ');
-          const u = unknown.get(key) ?? { hint: key, receipts: 0, lastReceipt: '' };
+          const key = [hints.salesplayCustomerId, hints.phone]
+            .filter(Boolean)
+            .join(' / ');
+          const u = unknown.get(key) ?? {
+            hint: key,
+            receipts: 0,
+            lastReceipt: '',
+          };
           u.receipts++;
           u.lastReceipt = r.receiptNumber ?? r.salesplayReceiptId;
           unknown.set(key, u);
@@ -720,7 +766,12 @@ export class SalesplayWebhookService {
           where: { id: r.id },
           data: { customerId },
         });
-        report.pointsAwarded += await this.maybeAwardLoyalty(parsed, r.id, customerId, null);
+        report.pointsAwarded += await this.maybeAwardLoyalty(
+          parsed,
+          r.id,
+          customerId,
+          null,
+        );
         this.afterMemberPurchase(parsed, customerId, null);
       }
     }
@@ -766,7 +817,8 @@ function isUuid(value: string): boolean {
 function describeStockLines(lines: StockLine[]): string {
   return lines
     .map(
-      (l) => `${l.productId}${l.variantLabel ? ` ${l.variantLabel}` : ''}×${l.qty}`,
+      (l) =>
+        `${l.productId}${l.variantLabel ? ` ${l.variantLabel}` : ''}×${l.qty}`,
     )
     .join(', ');
 }

@@ -7,12 +7,14 @@ import {
   fetchCustomerIds,
   fetchCommerceOrders,
   fetchCustomerDetail,
+  fetchCustomerPurchaseHistory,
   fetchOrdersSummary,
   fetchCustomers,
   issueCampaignToCustomers,
   type ActivitySummary,
   type AdminCustomer,
   type AdminCustomerDetail,
+  type PurchaseHistory,
   type AdminOrder,
   type AwardState,
   type CampaignSummary,
@@ -24,6 +26,7 @@ import {
 import { formatPhone, OPEN_MEMBER_EVENT, takePendingMember } from '../memberNav';
 import { MemberLoginPinDrawer } from './MemberLoginPinDrawer';
 import { MemberVouchersDrawer } from './MemberVouchersDrawer';
+import { SpendCheckPanel } from './SpendCheckPanel';
 
 const PAGE_SIZES = [20, 50, 100];
 /** Wait this long after the last keystroke before querying. */
@@ -294,6 +297,8 @@ export function CustomersList() {
   const [applied, setApplied] = useState<CustomerFilters>(EMPTY_FILTERS);
   const [sort, setSort] = useState<SortState>({ by: 'createdAt', dir: 'desc' });
   const [page, setPage] = useState(1);
+  /** Bumped after repairing spend so the page re-reads the corrected totals. */
+  const [refreshKey, setRefreshKey] = useState(0);
   const [pageSize, setPageSize] = useState(PAGE_SIZES[0]);
   const [data, setData] = useState<CustomersPage | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -355,7 +360,7 @@ export function CustomersList() {
     return () => {
       cancelled = true;
     };
-  }, [page, pageSize, sort, applied]);
+  }, [page, pageSize, sort, applied, refreshKey]);
 
   // The active / lapsed / never-bought glance follows the "active within" window.
   const activeDaysApplied = applied.activeDays || DEFAULT_ACTIVE_DAYS;
@@ -759,6 +764,8 @@ export function CustomersList() {
         </div>
       </section>
 
+      <SpendCheckPanel onRepaired={() => setRefreshKey((k) => k + 1)} />
+
       {profileId ? (
         <MemberProfilePanel
           customerId={profileId}
@@ -856,6 +863,11 @@ function ledgerReason(reason: string): string {
 }
 
 /** A member at a glance: totals, recent orders, vouchers, points, and what staff can do. */
+/** Purchases loaded for the panel; the API caps this at 200. */
+const PURCHASE_LIMIT = 200;
+/** Purchases listed before the panel stops and says how many more there are. */
+const PURCHASES_SHOWN = 20;
+
 function MemberProfilePanel({
   customerId,
   row: listRow,
@@ -872,6 +884,7 @@ function MemberProfilePanel({
   const [detail, setDetail] = useState<AdminCustomerDetail | null>(null);
   const [orders, setOrders] = useState<AdminOrder[] | null>(null);
   const [paidOrders, setPaidOrders] = useState<number | null>(null);
+  const [history, setHistory] = useState<PurchaseHistory | null | undefined>(undefined);
   const [foundRow, setFoundRow] = useState<AdminCustomer | null>(null);
   const [error, setError] = useState<string | null>(null);
   const row = listRow ?? foundRow;
@@ -882,18 +895,22 @@ function MemberProfilePanel({
     setDetail(null);
     setOrders(null);
     setPaidOrders(null);
+    setHistory(undefined);
     setFoundRow(null);
     setError(null);
     Promise.all([
       fetchCustomerDetail(customerId),
       fetchCommerceOrders({ customerId, sort: 'placed_desc', limit: 5 }),
       fetchOrdersSummary({ customerId }),
+      // Purchases are extra: the rest of the panel still loads without them.
+      fetchCustomerPurchaseHistory(customerId, PURCHASE_LIMIT).catch(() => null),
     ])
-      .then(async ([d, o, sum]) => {
+      .then(async ([d, o, sum, ph]) => {
         if (cancelled) return;
         setDetail(d);
         setOrders(o.orders);
         setPaidOrders(sum.paidOrders);
+        setHistory(ph);
         if (!listRow) {
           const found = await fetchCustomers({ page: 1, pageSize: 5, filters: { search: d.phoneE164 } });
           if (!cancelled) setFoundRow(found.items.find((c) => c.id === customerId) ?? null);
@@ -924,7 +941,18 @@ function MemberProfilePanel({
   const tier = row?.memberTier ?? null;
   const joined = row?.createdAt ?? detail?.createdAt;
   const points = row?.pointsBalance ?? detail?.wallet?.pointsCached ?? 0;
-  const spent = row?.lifetimeSpentCents ?? detail?.storedWallet?.lifetimeSpentCents ?? 0;
+  // Worked out from the purchases themselves. The list's lifetimeSpentCents is
+  // a running total of the same thing, kept up to date as purchases happen, so
+  // it stands in while these load — and the two agree.
+  const storedSpent = row?.lifetimeSpentCents ?? detail?.storedWallet?.lifetimeSpentCents ?? 0;
+  const capped = !!history && history.summary.purchases >= PURCHASE_LIMIT;
+  const spentValue =
+    history === undefined ? null : history ? history.summary.spendCents : storedSpent;
+  const spentLabel = !history
+    ? 'spent in total'
+    : capped
+      ? `spent (last ${PURCHASE_LIMIT})`
+      : 'spent in total';
   const waDigits = phone.replace(/\D/g, '');
 
   return (
@@ -970,8 +998,8 @@ function MemberProfilePanel({
         {error ? <p className="viewError">{error}</p> : null}
         <section className="statStrip statStrip--3">
           <div>
-            <b>{spent > 0 ? formatRm(spent) : 'RM 0'}</b>
-            <span>spent in total</span>
+            <b>{spentValue === null ? '…' : formatRm(spentValue)}</b>
+            <span>{spentLabel}</span>
           </div>
           <div>
             <b>{points.toLocaleString()}</b>
@@ -1006,6 +1034,58 @@ function MemberProfilePanel({
             </ul>
           ) : null}
         </section>
+
+        {history === undefined ? (
+          <section>
+            <h3>Purchases</h3>
+            <p className="viewMuted">Loading…</p>
+          </section>
+        ) : null}
+
+        {history && history.purchases.length === 0 ? (
+          <section>
+            <h3>Purchases</h3>
+            <p className="viewMuted">
+              Nothing recorded yet — neither an in-store receipt nor a paid online order.
+            </p>
+          </section>
+        ) : null}
+
+        {history && history.purchases.length > 0 ? (
+          <section>
+            <h3>
+              Purchases{' '}
+              <small className="viewMuted">
+                {history.summary.purchases} · {formatRm(history.summary.spendCents)} ·{' '}
+                {history.summary.pointsFromPurchases.toLocaleString()} points earned
+              </small>
+            </h3>
+            <ul className="panelList">
+              {history.purchases.slice(0, PURCHASES_SHOWN).map((p) => (
+                <li key={`${p.channel}-${p.id}`}>
+                  <b>{p.channel === 'in_store' ? 'In store' : 'Online'}</b>
+                  <span>
+                    {p.items.length > 0
+                      ? p.items.map((i) => (i.qty > 1 ? `${i.qty}× ${i.name}` : i.name)).join(', ')
+                      : p.reference}
+                    <small>
+                      {shortDate(p.occurredAt)} · {formatRm(p.amountCents)}
+                      {p.pointsEarned > 0 ? ` · +${p.pointsEarned.toLocaleString()} points` : ''}
+                      {p.refunded ? ' · refunded' : ''}
+                    </small>
+                  </span>
+                  {p.check === 'missing' ? <span className="cellSub">No points</span> : null}
+                  {p.check === 'mismatch' ? <span className="cellSub">Points look wrong</span> : null}
+                </li>
+              ))}
+            </ul>
+            {history.purchases.length > PURCHASES_SHOWN ? (
+              <p className="viewMuted">
+                {history.purchases.length - PURCHASES_SHOWN} older purchases not shown.
+              </p>
+            ) : null}
+          </section>
+        ) : null}
 
         {row?.awards ? (
           <section>

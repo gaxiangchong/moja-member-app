@@ -1103,6 +1103,92 @@ export async function fetchCustomerDetail(id: string): Promise<AdminCustomerDeta
   return parseCatalogResponse<AdminCustomerDetail>(res);
 }
 
+/**
+ * A member's purchases, in-store (SalesPlay receipts) and online, newest first,
+ * with the points each one earned. `summary.spendCents` covers the purchases
+ * returned, so it is the member's whole spend only when `purchases` is below
+ * the limit asked for.
+ */
+export type PurchaseHistoryItem = {
+  channel: 'in_store' | 'online';
+  id: string;
+  reference: string;
+  occurredAt: string;
+  amountCents: number;
+  items: { name: string; qty: number; lineTotalCents: number }[];
+  pointsEarned: number;
+  pointsRedeemed: number;
+  pointsReversed: number;
+  basePoints: number;
+  check: 'ok' | 'missing' | 'mismatch' | 'reversed' | 'not_eligible';
+  note: string | null;
+  refunded: boolean;
+};
+
+export type PurchaseHistory = {
+  pointsPerRm: number;
+  summary: {
+    purchases: number;
+    spendCents: number;
+    pointsFromPurchases: number;
+    missing: number;
+    mismatch: number;
+    ledger: {
+      purchases: number;
+      redemptions: number;
+      reversals: number;
+      other: number;
+      balance: number;
+    };
+  };
+  purchases: PurchaseHistoryItem[];
+};
+
+export async function fetchCustomerPurchaseHistory(
+  id: string,
+  limit = 200,
+): Promise<PurchaseHistory> {
+  const res = await authorizedFetch(
+    `/admin/customers/${encodeURIComponent(id)}/purchase-history?limit=${limit}`,
+  );
+  return parseCatalogResponse<PurchaseHistory>(res);
+}
+
+/**
+ * One member whose stored lifetime spend disagrees with the orders and receipts
+ * behind it.
+ */
+export type SpendCorrection = {
+  customerId: string;
+  phoneE164: string;
+  displayName: string | null;
+  storedCents: number;
+  actualCents: number;
+  differenceCents: number;
+};
+
+export type SpendRecalcResult = {
+  dryRun: boolean;
+  membersChecked: number;
+  membersCorrected: number;
+  differenceCents: number;
+  sample: SpendCorrection[];
+};
+
+/** What repairing lifetime spend would change. Writes nothing. */
+export async function previewMemberSpendRecalc(): Promise<SpendRecalcResult> {
+  const res = await authorizedFetch('/admin/reports/member-spend/recalc');
+  return parseCatalogResponse<SpendRecalcResult>(res);
+}
+
+/** Writes every member's lifetime spend back to what they actually spent. */
+export async function applyMemberSpendRecalc(): Promise<SpendRecalcResult> {
+  const res = await authorizedFetch('/admin/reports/member-spend/recalc', {
+    method: 'POST',
+  });
+  return parseCatalogResponse<SpendRecalcResult>(res);
+}
+
 /** What the Login PIN panel needs to know about a member. */
 export type CustomerLoginStatus = {
   id: string;
