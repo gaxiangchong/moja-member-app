@@ -1,10 +1,18 @@
 import { useEffect, useState } from 'react';
 import {
   fetchCustomerReport,
+  fetchPointsProvenance,
   fetchRepeatPurchaseReport,
   type CustomerReport,
+  type PointsProvenanceReport,
   type RepeatPurchaseReport,
 } from '../api';
+
+const ORPHAN_REASON: Record<string, string> = {
+  missing: 'the order or receipt has been deleted',
+  other_member: 'the purchase belongs to another member',
+  unreferenced: 'the entry names no purchase at all',
+};
 
 const MONTH_LABEL = new Intl.DateTimeFormat('en-MY', {
   month: 'short',
@@ -72,6 +80,7 @@ const TIER_LABEL: Record<string, string> = {
 export function CustomerReports() {
   const [report, setReport] = useState<CustomerReport | null>(null);
   const [repeat, setRepeat] = useState<RepeatPurchaseReport | null>(null);
+  const [points, setPoints] = useState<PointsProvenanceReport | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -81,6 +90,11 @@ export function CustomerReports() {
     fetchRepeatPurchaseReport()
       .then((r) => {
         if (!cancelled) setRepeat(r);
+      })
+      .catch(() => undefined);
+    fetchPointsProvenance()
+      .then((r) => {
+        if (!cancelled) setPoints(r);
       })
       .catch(() => undefined);
     fetchCustomerReport()
@@ -306,6 +320,83 @@ export function CustomerReports() {
         <p className="viewMuted" style={{ marginBottom: 0 }}>
           An address without consent cannot be mailed. This is the ceiling on any email campaign.
         </p>
+      </section>
+
+      <section className="panel">
+        <h2 className="panelTitle">Where their points came from</h2>
+        <p className="viewMuted" style={{ marginTop: 4 }}>
+          Only two of the ways a member earns points are purchases, so holding points with an empty purchase
+          list is usually right — a birthday gift or an imported balance does exactly that.
+        </p>
+        {!points ? <p className="viewMuted">Loading…</p> : null}
+        {points ? (
+          <>
+            <p>
+              <strong>{points.membersWithPoints.toLocaleString()}</strong> members hold points.{' '}
+              <strong>{points.membersWithoutPurchases.toLocaleString()}</strong> of them have no order and no
+              receipt to their name.
+            </p>
+            <table className="dataTable">
+              <thead>
+                <tr>
+                  <th>Earned from</th>
+                  <th>Members</th>
+                  <th>Points</th>
+                </tr>
+              </thead>
+              <tbody>
+                {points.sources.map((src) => (
+                  <tr key={src.key}>
+                    <td>{src.label}</td>
+                    <td className="gridNumeric">{src.members.toLocaleString()}</td>
+                    <td className="gridNumeric">{src.points.toLocaleString()}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+
+            <h3 style={{ marginTop: 20 }}>Points with nothing behind them</h3>
+            {points.orphans.entries === 0 ? (
+              <p className="viewMuted" style={{ marginBottom: 0 }}>
+                None. Every purchase that earned points still has its order or receipt.
+              </p>
+            ) : (
+              <>
+                <p>
+                  <strong>{points.orphans.points.toLocaleString()} points</strong> across{' '}
+                  {points.orphans.entries.toLocaleString()} entr{points.orphans.entries === 1 ? 'y' : 'ies'} and{' '}
+                  {points.orphans.members.toLocaleString()} member{points.orphans.members === 1 ? '' : 's'} were
+                  earned on a purchase that is no longer there.
+                </p>
+                <table className="dataTable">
+                  <thead>
+                    <tr>
+                      <th>Member</th>
+                      <th>Points</th>
+                      <th>Why</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {points.orphans.sample.map((o) => (
+                      <tr key={`${o.customerId}-${o.referenceId ?? o.reason}`}>
+                        <td>
+                          {o.displayName || 'No name yet'}
+                          <small className="cellSub"> {o.phoneE164}</small>
+                        </td>
+                        <td className="gridNumeric">{o.points.toLocaleString()}</td>
+                        <td>{ORPHAN_REASON[o.kind] ?? o.kind}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                <p className="viewMuted" style={{ marginBottom: 0 }}>
+                  Nothing is changed here. The deleted purchase is the only evidence of what these members
+                  bought, so whether the points stay is a decision to take member by member.
+                </p>
+              </>
+            )}
+          </>
+        ) : null}
       </section>
     </div>
   );

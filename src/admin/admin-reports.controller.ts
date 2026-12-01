@@ -33,6 +33,7 @@ import { SalesplayLiveSyncService } from '../salesplay/salesplay-live-sync.servi
 import { SalesplayPullService } from '../salesplay/salesplay-pull.service';
 import { FinanceReportService } from './finance-report.service';
 import { CustomerReportsService } from './customer-reports.service';
+import { PointsProvenanceService } from './points-provenance.service';
 import { RepeatPurchaseService } from './repeat-purchase.service';
 import { MemberSpendService } from './member-spend.service';
 
@@ -49,7 +50,15 @@ export class AdminReportsController {
     private readonly memberSpend: MemberSpendService,
     private readonly customerReports: CustomerReportsService,
     private readonly repeatPurchase: RepeatPurchaseService,
+    private readonly pointsProvenance: PointsProvenanceService,
   ) {}
+
+  /** Where members' points came from, and which have no purchase behind them. */
+  @Get('customers/points-provenance')
+  @RequirePermissions(P.REPORT_VIEW, P.LOYALTY_READ)
+  pointsProvenanceReport() {
+    return this.pointsProvenance.report();
+  }
 
   /** Whether members come back: repeat rate, how long they take, and by signup month. */
   @Get('customers/repeat')

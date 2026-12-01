@@ -1243,6 +1243,33 @@ export async function fetchRepeatPurchaseReport(): Promise<RepeatPurchaseReport>
   return parseCatalogResponse<RepeatPurchaseReport>(res);
 }
 
+/** Where members' points came from, and which have no purchase behind them. */
+export type PointsProvenanceReport = {
+  membersWithPoints: number;
+  membersWithoutPurchases: number;
+  sources: { key: string; label: string; members: number; points: number }[];
+  orphans: {
+    entries: number;
+    points: number;
+    members: number;
+    sample: {
+      customerId: string;
+      phoneE164: string;
+      displayName: string | null;
+      points: number;
+      reason: string;
+      referenceType: string | null;
+      referenceId: string | null;
+      kind: 'missing' | 'other_member' | 'unreferenced';
+    }[];
+  };
+};
+
+export async function fetchPointsProvenance(): Promise<PointsProvenanceReport> {
+  const res = await authorizedFetch('/admin/reports/customers/points-provenance');
+  return parseCatalogResponse<PointsProvenanceReport>(res);
+}
+
 /** What the Login PIN panel needs to know about a member. */
 export type CustomerLoginStatus = {
   id: string;
