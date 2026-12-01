@@ -1219,6 +1219,30 @@ export async function fetchCustomerReport(): Promise<CustomerReport> {
   return parseCatalogResponse<CustomerReport>(res);
 }
 
+/** Whether members come back, across both channels. */
+export type RepeatPurchaseReport = {
+  buyers: number;
+  once: number;
+  twice: number;
+  threePlus: number;
+  repeatRatePercent: number;
+  medianDaysToReturn: number | null;
+  returnWindows: { key: string; label: string; members: number }[];
+  cohorts: {
+    month: string;
+    members: number;
+    buyers: number;
+    judged: number;
+    returned: number;
+    returnRatePercent: number | null;
+  }[];
+};
+
+export async function fetchRepeatPurchaseReport(): Promise<RepeatPurchaseReport> {
+  const res = await authorizedFetch('/admin/reports/customers/repeat');
+  return parseCatalogResponse<RepeatPurchaseReport>(res);
+}
+
 /** What the Login PIN panel needs to know about a member. */
 export type CustomerLoginStatus = {
   id: string;

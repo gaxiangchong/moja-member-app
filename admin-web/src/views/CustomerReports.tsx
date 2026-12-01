@@ -1,5 +1,21 @@
 import { useEffect, useState } from 'react';
-import { fetchCustomerReport, type CustomerReport } from '../api';
+import {
+  fetchCustomerReport,
+  fetchRepeatPurchaseReport,
+  type CustomerReport,
+  type RepeatPurchaseReport,
+} from '../api';
+
+const MONTH_LABEL = new Intl.DateTimeFormat('en-MY', {
+  month: 'short',
+  year: 'numeric',
+  timeZone: 'UTC',
+});
+
+function monthName(yyyymm: string): string {
+  const parsed = new Date(`${yyyymm}-01T00:00:00Z`);
+  return Number.isNaN(parsed.getTime()) ? yyyymm : MONTH_LABEL.format(parsed);
+}
 
 function formatRm(cents: number): string {
   return `RM ${(cents / 100).toLocaleString('en-MY', {
@@ -55,10 +71,18 @@ const TIER_LABEL: Record<string, string> = {
  */
 export function CustomerReports() {
   const [report, setReport] = useState<CustomerReport | null>(null);
+  const [repeat, setRepeat] = useState<RepeatPurchaseReport | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
+    // Coming back is the slower query of the two, so it loads on its own and
+    // the rest of the page does not wait for it.
+    fetchRepeatPurchaseReport()
+      .then((r) => {
+        if (!cancelled) setRepeat(r);
+      })
+      .catch(() => undefined);
     fetchCustomerReport()
       .then((r) => {
         if (!cancelled) setReport(r);
@@ -131,6 +155,92 @@ export function CustomerReports() {
           {formatRm(spend.totalCents)} spent in total, averaging {formatRm(spend.averagePerBuyerCents)} per buyer.
           A high top-tenth share means the shop leans on a few regulars.
         </p>
+      </section>
+
+      <section className="panel">
+        <h2 className="panelTitle">Whether they come back</h2>
+        {!repeat ? <p className="viewMuted">Loading…</p> : null}
+        {repeat && repeat.buyers === 0 ? (
+          <p className="viewMuted" style={{ marginBottom: 0 }}>
+            No purchases recorded yet, so there is nothing to come back from.
+          </p>
+        ) : null}
+        {repeat && repeat.buyers > 0 ? (
+          <>
+            <section className="statStrip statStrip--3" style={{ marginTop: 12 }}>
+              <div>
+                <b>{repeat.repeatRatePercent}%</b>
+                <span>of buyers came back</span>
+              </div>
+              <div>
+                <b>
+                  {repeat.medianDaysToReturn === null
+                    ? '—'
+                    : `${repeat.medianDaysToReturn} days`}
+                </b>
+                <span>median wait before returning</span>
+              </div>
+              <div>
+                <b>{repeat.once.toLocaleString()}</b>
+                <span>bought once and never again</span>
+              </div>
+            </section>
+            <div className="hbarPanel" style={{ marginTop: 16 }}>
+              {repeat.returnWindows.map((w) => (
+                <BarRow
+                  key={w.key}
+                  label={w.label}
+                  value={w.members}
+                  max={Math.max(1, ...repeat.returnWindows.map((x) => x.members))}
+                  note={share(w.members, repeat.twice + repeat.threePlus)}
+                />
+              ))}
+            </div>
+            <p className="viewMuted">
+              {repeat.buyers.toLocaleString()} members have bought:{' '}
+              {repeat.once.toLocaleString()} once, {repeat.twice.toLocaleString()} twice,{' '}
+              {repeat.threePlus.toLocaleString()} three times or more. Two purchases on one day count as one
+              visit.
+            </p>
+            <h3 style={{ marginTop: 20 }}>By the month they joined</h3>
+            <table className="dataTable">
+              <thead>
+                <tr>
+                  <th>Joined</th>
+                  <th>Members</th>
+                  <th>Bought</th>
+                  <th>Came back within 3 months</th>
+                </tr>
+              </thead>
+              <tbody>
+                {repeat.cohorts.map((c) => (
+                  <tr key={c.month}>
+                    <td>{monthName(c.month)}</td>
+                    <td className="gridNumeric">{c.members.toLocaleString()}</td>
+                    <td className="gridNumeric">{c.buyers.toLocaleString()}</td>
+                    <td className="gridNumeric">
+                      {c.returnRatePercent === null ? (
+                        <span className="viewMuted">Too soon to say</span>
+                      ) : (
+                        <>
+                          {c.returnRatePercent}%
+                          <small className="cellSub">
+                            {' '}
+                            {c.returned} of {c.judged}
+                          </small>
+                        </>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <p className="viewMuted" style={{ marginBottom: 0 }}>
+              A first-time buyer who has not yet had three months to return is left out of the rate rather than
+              counted against it, so a recent month is not punished for being recent.
+            </p>
+          </>
+        ) : null}
       </section>
 
       <section className="panel">

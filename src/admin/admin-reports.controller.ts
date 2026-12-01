@@ -33,6 +33,7 @@ import { SalesplayLiveSyncService } from '../salesplay/salesplay-live-sync.servi
 import { SalesplayPullService } from '../salesplay/salesplay-pull.service';
 import { FinanceReportService } from './finance-report.service';
 import { CustomerReportsService } from './customer-reports.service';
+import { RepeatPurchaseService } from './repeat-purchase.service';
 import { MemberSpendService } from './member-spend.service';
 
 @Controller('admin/reports')
@@ -47,7 +48,15 @@ export class AdminReportsController {
     private readonly finance: FinanceReportService,
     private readonly memberSpend: MemberSpendService,
     private readonly customerReports: CustomerReportsService,
+    private readonly repeatPurchase: RepeatPurchaseService,
   ) {}
+
+  /** Whether members come back: repeat rate, how long they take, and by signup month. */
+  @Get('customers/repeat')
+  @RequirePermissions(P.REPORT_VIEW, P.CUSTOMER_READ)
+  repeatPurchaseReport() {
+    return this.repeatPurchase.report();
+  }
 
   /** How spend is spread, which channels members buy through, and who a campaign can reach. */
   @Get('customers')
