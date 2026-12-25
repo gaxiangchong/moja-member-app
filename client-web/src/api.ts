@@ -1,17 +1,46 @@
+import {
+  readPersisted,
+  removePersisted,
+  writePersisted,
+} from './platform/storage';
+
 const base = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:3153';
 
 const TOKEN_KEY = 'moja_access_token';
 
+/**
+ * The session token is held in memory and mirrored to durable storage.
+ *
+ * Native storage (Preferences / SharedPreferences) is async, and the token is
+ * read on every authenticated request, so reading through to it would make
+ * `getToken()` async and every caller with it. Instead the value is hydrated
+ * once at startup (see `hydrateToken`) and kept here; writes go to storage in
+ * the background. On web the durable layer is still `localStorage`, so nothing
+ * about the web app's behaviour changes.
+ */
+let tokenCache: string | null = null;
+
 export function getToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
+  return tokenCache;
 }
 
 export function setToken(token: string): void {
-  localStorage.setItem(TOKEN_KEY, token);
+  tokenCache = token;
+  void writePersisted(TOKEN_KEY, token);
 }
 
 export function clearToken(): void {
-  localStorage.removeItem(TOKEN_KEY);
+  tokenCache = null;
+  void removePersisted(TOKEN_KEY);
+}
+
+/**
+ * Loads the stored token into memory. Must finish before the app renders, or
+ * a returning member is briefly treated as signed out and the first
+ * authenticated request throws SessionExpiredError.
+ */
+export async function hydrateToken(): Promise<void> {
+  tokenCache = await readPersisted(TOKEN_KEY);
 }
 
 /** Dispatched when the API rejects a request with 401 (invalid/expired session). */
