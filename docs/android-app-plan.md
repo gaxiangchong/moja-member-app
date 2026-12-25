@@ -6,11 +6,28 @@ app, same codebase as the member web app. This is the Phase 5 item from
 19 Sep 2026: **Capacitor wrap of `client-web`; `mobile/` (Expo) is not developed
 further.**
 
-Status: **Phase A is built** (commit `Android Phase A`) — Capacitor installed,
-`android/` generated and committed, native build scripts and env guards in place,
-`cap sync` verified. Nothing has been compiled into an APK or run on a device
-yet, and no `client-web` screen or API call has changed. Phases B–E below are
+Status: **Phases A and B are built.** The shell runs the member web app, and
+the five problems in §3 are each addressed: service worker and install banner
+skipped on native, token in Preferences, hardware back resolved against the UI,
+payment in a Custom Tab with a deep-link return, and the WebView origin fixed.
+Nothing has been compiled into an APK or run on a device yet. Phases C–E are
 still plan only.
+
+**Outstanding from Phase B — needs art or a device:**
+
+- **Launcher icons are still Capacitor's default.** `@capacitor/assets` needs a
+  1024×1024 source; the largest brand art in the repo is
+  `client-web/public/icons/icon-512.png`, and the 1024px files under
+  `mobile/assets` are the stock Expo placeholder, not the brand. Drop a
+  1024×1024 logo at `client-web/resources/icon.png`, then
+  `npx @capacitor/assets generate --android`.
+- **Safe areas and the keyboard need a real screen.** The activity enables
+  edge-to-edge, so the app draws under the status bar. `index.html` already sets
+  `viewport-fit=cover`, no fixed element anchors to `top: 0` without an inset,
+  and the member content container now clears the status bar — but every screen,
+  the PIN keypad and the OTP boxes still have to be seen on a device.
+- **The member loop end to end on a phone** (Phase B step 7), which is what
+  "done" means for this phase.
 
 Decisions taken in Phase A, both permanent:
 

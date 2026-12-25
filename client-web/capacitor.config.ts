@@ -41,9 +41,18 @@ const config: CapacitorConfig = {
       showSpinner: false,
     },
     StatusBar: {
-      style: 'LIGHT',
-      backgroundColor: '#00348d',
-      overlaysWebView: false,
+      // MainActivity calls EdgeToEdge.enable(), and opting out of edge-to-edge
+      // is deprecated for the SDK level this app targets — so the WebView
+      // genuinely does extend under the system bars. Say so here rather than
+      // asking the plugin to inset it, and let the CSS handle the overlap via
+      // env(safe-area-inset-*), which index.html already enables with
+      // viewport-fit=cover.
+      //
+      // Dark icons: the app background is light (#f4f8ff), and with an
+      // overlaying bar there is no backgroundColor to set — it is transparent
+      // over the page.
+      style: 'DARK',
+      overlaysWebView: true,
     },
   },
 };

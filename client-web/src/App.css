@@ -627,6 +627,10 @@
   min-width: 0;
   margin: 0 auto;
   padding: 16px;
+  /* The native shell draws edge to edge, so the first row of content starts
+     under the status bar without this. env() is 0 in a browser tab, which
+     leaves the web layout exactly as it was. */
+  padding-top: max(16px, env(safe-area-inset-top));
   padding-left: max(16px, env(safe-area-inset-left));
   padding-right: max(16px, env(safe-area-inset-right));
   display: grid;
