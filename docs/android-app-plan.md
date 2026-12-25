@@ -6,7 +6,18 @@ app, same codebase as the member web app. This is the Phase 5 item from
 19 Sep 2026: **Capacitor wrap of `client-web`; `mobile/` (Expo) is not developed
 further.**
 
-This document is the plan only. Nothing here has been implemented yet.
+Status: **Phase A is built** (commit `Android Phase A`) — Capacitor installed,
+`android/` generated and committed, native build scripts and env guards in place,
+`cap sync` verified. Nothing has been compiled into an APK or run on a device
+yet, and no `client-web` screen or API call has changed. Phases B–E below are
+still plan only.
+
+Decisions taken in Phase A, both permanent:
+
+| | Value | Why it cannot drift |
+| --- | --- | --- |
+| `appId` | `com.mojamaison.member` | Fixed once the first build reaches Play |
+| WebView origin | `https://app.mojamaison.com` | Baked into API CORS, the Xendit registration and the App Links domain |
 
 ---
 
@@ -146,10 +157,10 @@ four things:
 WebView origin is our own domain, e.g.
 
 ```ts
-server: { androidScheme: 'https', hostname: 'app.mojabakes.com' }
+server: { androidScheme: 'https', hostname: 'app.mojamaison.com' }
 ```
 
-The app then runs at `https://app.mojabakes.com` *from local files* (no network
+The app then runs at `https://app.mojamaison.com` *from local files* (no network
 hit for the shell), which is a legitimate registrable origin for Xendit, matches
 the App Links domain, and is one clean entry to add to `CLIENT_WEB_ORIGIN` and
 `XENDIT_COMPONENTS_ORIGINS`. Pick the hostname before any other work — it is
@@ -228,7 +239,7 @@ Keep the draft cart and pending-payment records in `sessionStorage` /
 
 ### Phase A — Shell up and running (2–3 days)
 
-1. Decide the app hostname (§3.1) and the package id (`com.mojabakes.member` —
+1. Decide the app hostname (§3.1) and the package id (`com.mojamaison.member` —
    permanent, cannot be changed after the first Play upload).
 2. `npm i @capacitor/core @capacitor/cli @capacitor/android` in `client-web`;
    `npx cap init`; `npx cap add android`.
