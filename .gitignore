@@ -51,3 +51,6 @@ desktop.ini
 
 # Optional local tooling
 .eslintcache
+
+# Claude Code: per-machine permission allowlist, not shared
+.claude/settings.local.json
