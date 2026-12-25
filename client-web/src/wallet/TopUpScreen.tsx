@@ -8,6 +8,7 @@ import {
 } from '../api';
 import { HIDDEN_PAYMENT_CHANNELS } from '../payments/channels';
 import { savePendingPayment } from '../payments/pendingPayment';
+import { openExternalUrl } from '../platform/externalUrl';
 import { formatRm } from '../shop/data/mockCatalog';
 import { bonusForTopUp, parseRmToCents } from './topUpBonus';
 
@@ -127,7 +128,8 @@ export function TopUpScreen({
         // The payment page may not bring the member back, so remember it and
         // let the app confirm the payment when it regains focus.
         savePendingPayment({ referenceId: session.referenceId, purpose: 'wallet_topup' });
-        window.location.href = session.redirectUrl;
+        // Custom Tab on native, plain navigation on web — see platform/externalUrl.
+        await openExternalUrl(session.redirectUrl);
         return;
       }
       setError('We could not open the payment page. Please try again.');

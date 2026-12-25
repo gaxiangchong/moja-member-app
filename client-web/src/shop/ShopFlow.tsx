@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { useBackHandler } from '../platform/backButton';
+import { openExternalUrl } from '../platform/externalUrl';
 
 import {
   DELIVERY_CLASS_LABELS,
@@ -1388,7 +1389,9 @@ export function ShopFlow({
           orderNumber: result.orderNumber,
           purpose: 'shop_order',
         });
-        window.location.href = result.redirectUrl;
+        // Web navigates; the shell opens a Custom Tab over the app so the app
+        // (and the session in it) is still there when the member comes back.
+        await openExternalUrl(result.redirectUrl);
         return;
       }
 

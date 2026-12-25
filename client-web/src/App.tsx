@@ -49,7 +49,8 @@ import {
   startBackButton,
   useBackHandler,
 } from './platform/backButton';
-import { hideSplashScreen } from './platform';
+import { hideSplashScreen, isNative, publicWebOrigin } from './platform';
+import { onAppResume, startDeepLinks } from './platform/deepLinks';
 import {
   clearPendingPayment,
   readPendingPayment,
@@ -705,6 +706,12 @@ function App() {
   const [error, setError] = useState<string | null>(null);
   const [hint, setHint] = useState<string | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
+  // Bumped when the OS hands the app a URL (App Links) or the app returns to
+  // the foreground. The query-parameter effects below re-read the address, so
+  // a deep link and a cold start from the same URL take the same path instead
+  // of each having their own routing code.
+  const [deepLinkTick, setDeepLinkTick] = useState(0);
+  const [resumeTick, setResumeTick] = useState(0);
   // Whether the sign-in overlay is showing. The app shell (Home/Shop/etc.)
   // renders underneath it at all times — guests can browse and build a cart
   // freely; this only opens when they ask to sign in, or when they try to
@@ -885,7 +892,7 @@ function App() {
     } catch {
       /* ignore invalid URL */
     }
-  }, []);
+  }, [deepLinkTick]);
 
   useEffect(() => {
     // Runs once on mount regardless of auth — cart-handoff consumption is a
@@ -971,7 +978,7 @@ function App() {
     } catch {
       /* ignore */
     }
-  }, [profile, loadMemberData]);
+  }, [profile, loadMemberData, deepLinkTick]);
 
   // Poll the server for a pending payment whenever the app is open and
   // visible. E-wallets like Touch 'n Go often don't redirect back to the
@@ -1064,7 +1071,7 @@ function App() {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('focus', onFocus);
     };
-  }, [profile, loadMemberData]);
+  }, [profile, loadMemberData, resumeTick]);
 
   useEffect(() => {
     try {
@@ -1074,7 +1081,7 @@ function App() {
     } catch {
       /* ignore invalid URL */
     }
-  }, []);
+  }, [deepLinkTick]);
 
   const applyOtpResponseHint = useCallback(
     (res: { channel?: string; _devCode?: string }) => {
@@ -1315,7 +1322,13 @@ function App() {
 
   const buildInviteUrl = useCallback(() => {
     const code = profile?.referralCode?.trim();
-    const base = `${window.location.origin}${window.location.pathname}`;
+    // An invite is for someone who does not have the app. In the shell
+    // window.location.origin is the Capacitor origin — a real domain, but one
+    // served from files inside the APK, so a link to it opens nothing for the
+    // friend receiving it. Use the configured web host there instead.
+    const base = isNative()
+      ? publicWebOrigin()
+      : `${window.location.origin}${window.location.pathname}`;
     return code ? `${base}?ref=${encodeURIComponent(code)}` : base;
   }, [profile?.referralCode]);
 
@@ -1573,6 +1586,54 @@ function App() {
     let dispose: (() => void) | undefined;
     let cancelled = false;
     void startBackButton(() => backExhausted.current()).then((d) => {
+      if (cancelled) d();
+      else dispose = d;
+    });
+    return () => {
+      cancelled = true;
+      dispose?.();
+    };
+  }, []);
+
+  // App Links for our own hostname: a payment return, or a referral invite
+  // opened by someone who already has the app. The incoming parameters are
+  // merged onto the app's own address and replayed through the handling above.
+  useEffect(() => {
+    let dispose: (() => void) | undefined;
+    let cancelled = false;
+    void startDeepLinks((url) => {
+      try {
+        const target = new URL(window.location.href);
+        url.searchParams.forEach((value, key) => {
+          target.searchParams.set(key, value);
+        });
+        window.history.replaceState(
+          {},
+          '',
+          `${target.pathname}${target.search}`,
+        );
+      } catch {
+        /* ignore an unparseable link */
+      }
+      setDeepLinkTick((t) => t + 1);
+    }).then((d) => {
+      if (cancelled) d();
+      else dispose = d;
+    });
+    return () => {
+      cancelled = true;
+      dispose?.();
+    };
+  }, []);
+
+  // Coming back from a payment Custom Tab produces no deep link at all if the
+  // member simply swiped it away, and a WebView under a tab does not always
+  // fire focus/visibilitychange. The pending-payment poll is the safety net
+  // for the whole payment flow, so make sure resuming always restarts it.
+  useEffect(() => {
+    let dispose: (() => void) | undefined;
+    let cancelled = false;
+    void onAppResume(() => setResumeTick((t) => t + 1)).then((d) => {
       if (cancelled) d();
       else dispose = d;
     });
