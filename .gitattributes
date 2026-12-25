@@ -1,0 +1,5 @@
+# The Gradle wrapper is a POSIX shell script: a CRLF shebang makes it
+# unrunnable on Linux and macOS ("bad interpreter"), and Windows checkouts
+# convert by default. Keep it LF whatever the local core.autocrlf says.
+client-web/android/gradlew text eol=lf
+*.sh text eol=lf

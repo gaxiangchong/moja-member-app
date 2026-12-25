@@ -28,6 +28,10 @@
     "bento:build": "npm run build --prefix bento-web",
     "admin:dev": "npm run dev --prefix admin-web",
     "admin:build": "npm run build --prefix admin-web",
+    "android:build": "npm run build:native --prefix client-web",
+    "android:sync": "npm run cap:sync --prefix client-web",
+    "android:open": "npm run cap:open --prefix client-web",
+    "android:run": "npm run cap:run --prefix client-web",
     "perf:baseline": "node scripts/performance-baseline.mjs",
     "mobile:start": "npm run start --prefix mobile",
     "catalog:import-from-sites": "ts-node scripts/import-shop-catalog-from-sites.ts"

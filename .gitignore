@@ -12,6 +12,8 @@ build/
 !.env.example
 # Member web production build config — public URLs only, safe to commit.
 !client-web/.env.production
+# Android (Capacitor) build config — public URLs only, safe to commit.
+!client-web/.env.native
 
 # Local import/export files (repo root only — not **/data/ e.g. client-web/src/shop/data)
 /data/
@@ -54,3 +56,15 @@ desktop.ini
 
 # Claude Code: per-machine permission allowlist, not shared
 .claude/settings.local.json
+
+# Capacitor Android — secrets and signing material.
+# The generated client-web/android/.gitignore already covers build output,
+# local.properties and the copied web bundle. These are the ones that must
+# never reach the repo: the upload keystore (losing it means the app can
+# never be updated again; leaking it means someone else can sign as us) and
+# the Firebase config.
+client-web/android/app/google-services.json
+client-web/android/app/*.keystore
+client-web/android/app/*.jks
+client-web/android/keystore.properties
+client-web/keystore.properties
