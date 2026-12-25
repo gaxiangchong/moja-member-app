@@ -44,6 +44,13 @@ import { SavingsCard } from './account/SavingsCard';
 import { TopUpScreen, type TopUpResult } from './wallet/TopUpScreen';
 import { InstallBanner } from './components/InstallBanner';
 import {
+  BACK_PRIORITY,
+  exitApp,
+  startBackButton,
+  useBackHandler,
+} from './platform/backButton';
+import { hideSplashScreen } from './platform';
+import {
   clearPendingPayment,
   readPendingPayment,
 } from './payments/pendingPayment';
@@ -58,6 +65,8 @@ import { ShopFlow } from './shop/ShopFlow';
 import { useShopStore } from './shop/store/useShopStore';
 
 const PENDING_REFERRAL_KEY = 'moja_pending_referral';
+/** How long a first back press on the home tab counts as "press again to exit". */
+const EXIT_PROMPT_MS = 2000;
 const PENDING_CART_HANDOFF_KEY = 'moja_pending_cart_handoff';
 const PENDING_SHOP_SCREEN_KEY = 'moja_pending_shop_screen';
 
@@ -1505,8 +1514,86 @@ function App() {
     };
   }, [profile?.phoneE164]);
 
+  // ——— Android hardware / gesture back ————————————————————————————
+  // There is no router to walk, so back is resolved against the UI itself:
+  // the top overlay, then whatever screen registered a handler (the shop
+  // flow), then the tab bar, and only then the app exits.
+  const closeTopOverlay = useCallback((): boolean => {
+    if (redeemedCode) {
+      setRedeemedCode(null);
+      return true;
+    }
+    if (redeemTarget) {
+      setRedeemTarget(null);
+      return true;
+    }
+    if (paymentResult) {
+      setPaymentResult(null);
+      return true;
+    }
+    if (topUp) {
+      setTopUp(null);
+      return true;
+    }
+    if (authOverlayOpen) {
+      setAuthOverlayOpen(false);
+      return true;
+    }
+    return false;
+  }, [redeemedCode, redeemTarget, paymentResult, topUp, authOverlayOpen]);
+  useBackHandler(true, closeTopOverlay, BACK_PRIORITY.overlay);
+
+  // Leaving the app is the one thing back must not do by accident, so the
+  // home tab asks for a second press rather than closing on the first.
+  const [exitPromptAt, setExitPromptAt] = useState<number | null>(null);
+  useEffect(() => {
+    if (exitPromptAt == null) return;
+    const t = window.setTimeout(() => setExitPromptAt(null), EXIT_PROMPT_MS);
+    return () => window.clearTimeout(t);
+  }, [exitPromptAt]);
+
+  // The platform subscription is created once, so it reads the current screen
+  // through a ref rather than closing over stale state.
+  const backExhausted = useRef<() => void>(() => {});
+  useEffect(() => {
+    backExhausted.current = () => {
+      if (tab !== 'home') {
+        setTab('home');
+        return;
+      }
+      if (exitPromptAt != null && Date.now() - exitPromptAt < EXIT_PROMPT_MS) {
+        void exitApp();
+        return;
+      }
+      setExitPromptAt(Date.now());
+    };
+  }, [tab, exitPromptAt]);
+
+  useEffect(() => {
+    let dispose: (() => void) | undefined;
+    let cancelled = false;
+    void startBackButton(() => backExhausted.current()).then((d) => {
+      if (cancelled) d();
+      else dispose = d;
+    });
+    return () => {
+      cancelled = true;
+      dispose?.();
+    };
+  }, []);
+
+  // React has painted by now; drop the native splash (see capacitor.config.ts).
+  useEffect(() => {
+    void hideSplashScreen();
+  }, []);
+
   return (
     <div className="app">
+      {exitPromptAt != null && (
+        <div className="exitToast" role="status">
+          Press back again to exit
+        </div>
+      )}
       {authOverlayOpen && (
         <main className="authMain" role="dialog" aria-modal="true" aria-label="Sign in">
           <div className="authGlass">

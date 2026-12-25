@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
+import { useBackHandler } from '../platform/backButton';
+
 import {
   DELIVERY_CLASS_LABELS,
   SHOP_FILTER_LABELS,
@@ -873,6 +875,35 @@ export function ShopFlow({
     setScreen('cart');
     setCheckoutErrors(null);
   };
+
+  /**
+   * Android back, while the shop tab is showing. Walks the flow back one step
+   * and reports that it consumed the press; on the landing screen it does not,
+   * which lets the app shell fall through to the tab bar.
+   */
+  const backWithinShop = useCallback((): boolean => {
+    switch (screen) {
+      case 'product':
+      case 'cart':
+        setScreen('browse');
+        setProductId(null);
+        setCheckoutErrors(null);
+        return true;
+      case 'checkout':
+      case 'paymentDemo':
+        setScreen('cart');
+        setCheckoutErrors(null);
+        return true;
+      case 'addresses':
+        setScreen('checkout');
+        setCheckoutErrors(null);
+        return true;
+      case 'browse':
+      default:
+        return false;
+    }
+  }, [screen]);
+  useBackHandler(true, backWithinShop);
 
   const openCheckout = () => {
     if (cart.length === 0) return;

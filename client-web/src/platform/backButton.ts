@@ -18,21 +18,42 @@ import { isNative } from './index';
 /** Return true if the press was consumed. */
 export type BackHandler = () => boolean;
 
-const handlers: BackHandler[] = [];
+type Registered = { handler: BackHandler; priority: number; seq: number };
 
-export function pushBackHandler(handler: BackHandler): () => void {
-  handlers.push(handler);
+const handlers: Registered[] = [];
+let seq = 0;
+
+/**
+ * Higher priority runs first; within one priority the most recently
+ * registered wins. Mount order alone is not enough — a modal opened over the
+ * shop flow mounts *after* it, but so does any screen pushed inside the flow,
+ * so overlays say so explicitly.
+ */
+export const BACK_PRIORITY = { screen: 50, overlay: 100 } as const;
+
+export function pushBackHandler(
+  handler: BackHandler,
+  priority: number = BACK_PRIORITY.screen,
+): () => void {
+  const entry: Registered = { handler, priority, seq: (seq += 1) };
+  handlers.push(entry);
   return () => {
-    const i = handlers.lastIndexOf(handler);
+    const i = handlers.indexOf(entry);
     if (i >= 0) handlers.splice(i, 1);
   };
 }
 
-/** Exported for tests; the subscription below is the only production caller. */
+/**
+ * Runs the registered handlers. Exported so the resolution order can be
+ * exercised directly; `startBackButton` is the only caller in the app.
+ */
 export function dispatchBack(): boolean {
-  for (let i = handlers.length - 1; i >= 0; i -= 1) {
+  const ordered = [...handlers].sort(
+    (a, b) => b.priority - a.priority || b.seq - a.seq,
+  );
+  for (const entry of ordered) {
     try {
-      if (handlers[i]()) return true;
+      if (entry.handler()) return true;
     } catch {
       /* a broken handler must not trap the member in the app */
     }
@@ -45,13 +66,15 @@ export function dispatchBack(): boolean {
  * later win, which matches how the UI stacks: an overlay opened on top of the
  * shop flow gets the back press before the shop flow does.
  */
-export function useBackHandler(active: boolean, handler: BackHandler): void {
+export function useBackHandler(
+  active: boolean,
+  handler: BackHandler,
+  priority: number = BACK_PRIORITY.screen,
+): void {
   useEffect(() => {
     if (!active) return;
-    return pushBackHandler(handler);
-    // The handler is re-registered whenever it changes, keeping the stack
-    // order stable relative to other screens.
-  }, [active, handler]);
+    return pushBackHandler(handler, priority);
+  }, [active, handler, priority]);
 }
 
 /**
