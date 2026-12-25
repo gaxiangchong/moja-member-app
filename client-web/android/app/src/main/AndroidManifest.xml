@@ -22,6 +22,25 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
+            <!--
+                Android App Links for the app host. autoVerify makes the OS
+                check /.well-known/assetlinks.json on that domain against this
+                app's signing certificate; only if it matches do these links
+                open the app instead of a browser. Until the release
+                fingerprint is published there (see
+                docs/android-app-plan.md Phase D), verification fails and
+                links keep opening the website — which is the safe default,
+                not a broken state.
+
+                This is how a payment return and a ?ref= invite reach the app.
+            -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="app.mojamaison.com" />
+            </intent-filter>
+
         </activity>
 
         <provider
