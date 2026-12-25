@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { isNative } from '../platform';
 
 /** Chrome/Edge/Android fire this before showing their own install UI. */
 type BeforeInstallPromptEvent = Event & {
@@ -14,9 +15,15 @@ const DISMISS_COOLDOWN_MS = 14 * 24 * 60 * 60 * 1000;
  * Registers `/sw.js` once the page has loaded. Dev builds skip it so Vite HMR
  * and the SW don't fight over stale assets; the production build registers it
  * and a waiting worker takes over on the next navigation.
+ *
+ * The native shell skips it too. There the app is already local files inside
+ * the APK, so a navigation-caching worker adds nothing — and it can serve a
+ * stale shell over the one `cap sync` just copied in, which would pin the app
+ * to an old bundle until the cache happened to clear.
  */
 export function registerServiceWorker(): void {
   if (!import.meta.env.PROD) return;
+  if (isNative()) return;
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch((err) => {
@@ -67,7 +74,11 @@ export type InstallPromptState = {
 export function useInstallPrompt(): InstallPromptState {
   const [deferred, setDeferred] = useState<BeforeInstallPromptEvent | null>(null);
   const [ios] = useState(() => typeof navigator !== 'undefined' && isIosSafari());
-  const [hidden, setHidden] = useState(() => isStandaloneDisplay() || recentlyDismissed());
+  // An "add to home screen" prompt inside an already-installed app is
+  // nonsense, and on native there is no beforeinstallprompt event to act on.
+  const [hidden, setHidden] = useState(
+    () => isNative() || isStandaloneDisplay() || recentlyDismissed(),
+  );
 
   useEffect(() => {
     if (hidden) return;
