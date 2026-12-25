@@ -37,6 +37,8 @@ const VOUCHER_IMAGE_ALLOWED_MIME: Record<string, string> = {
 const VOUCHER_IMAGE_MAX_BYTES = 3 * 1024 * 1024;
 import { auditActorBase } from '../admin-auth/audit-context.util';
 import { daysUntilBirthdayUtc } from '../common/birthday.util';
+import { assertBirthdayVoucherUsable } from '../rewards-workflow/birthday-voucher.rule';
+import { BirthdayGateService } from '../rewards-workflow/birthday-gate.service';
 import { AdminAuthService } from '../admin-auth/admin-auth.service';
 import { P, hasPermission } from '../admin-auth/permissions';
 import type { AdminAuthState } from '../admin-auth/types/admin-auth.types';
@@ -44,8 +46,17 @@ import { AuditService } from '../audit/audit.service';
 import { CustomersService } from '../customers/customers.service';
 import { PhoneNormalizerService } from '../customers/phone-normalizer.service';
 import { LoyaltyService } from '../loyalty/loyalty.service';
+import { tierForPoints, tierPointsRange } from '../loyalty/member-tier';
+import { phoneCandidates } from '../salesplay/salesplay-customer-match';
 import { PaymentsService } from '../payments/payments.service';
+import { PaymentsSettingsService } from '../payments/payments-settings.service';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  activityWhere,
+  awardFilterWhere,
+  DEFAULT_ACTIVE_DAYS,
+  loadEngagement,
+} from './customer-engagement';
 import { WalletService } from '../wallet/wallet.service';
 import { BentoSettingsService } from '../bento/bento-settings.service';
 import { normalizeIsoDateOnly } from '../bento/bento-schedule-rules.util';
@@ -56,7 +67,20 @@ import type { ActivateBentoSubscriptionDto } from './dto/activate-bento-subscrip
 import type { AdminBackfillLoyaltyDto } from './dto/admin-backfill-loyalty.dto';
 import type { AdminListAuditQueryDto } from './dto/admin-list-audit-query.dto';
 import type { AdminListCustomersQueryDto } from './dto/admin-list-customers-query.dto';
-import type { AdminListOrdersQueryDto } from './dto/admin-list-orders-query.dto';
+import { addDaysYmd } from '../orders/pickup-rules';
+import type {
+  AdminListOrdersQueryDto,
+  AdminOrdersSummaryQueryDto,
+} from './dto/admin-list-orders-query.dto';
+import {
+  kindWhere,
+  orderKind,
+  searchWhere,
+  shopDayRange,
+  TAB_STATUSES,
+  type OrderKind,
+  type OrderTab,
+} from './commerce-orders.util';
 import type { AdminLoyaltyAdjustmentDto } from './dto/admin-loyalty-adjustment.dto';
 import type { AdminReverseLoyaltyEntryDto } from './dto/admin-reverse-loyalty-entry.dto';
 import type { AdminUpdateCustomerDto } from './dto/admin-update-customer.dto';
@@ -67,6 +91,7 @@ import type { CreateVoucherPushRuleDto } from './dto/create-voucher-push-rule.dt
 import type { CreateWalkInCustomerDto } from './dto/create-walk-in-customer.dto';
 import type { GoodwillVoucherDto } from './dto/goodwill-voucher.dto';
 import type { RedeemVoucherDto } from './dto/redeem-voucher.dto';
+import type { UpdatePaymentsDemoModeDto } from './dto/update-payments-demo-mode.dto';
 import type { RevokeCustomerVoucherDto } from './dto/revoke-customer-voucher.dto';
 import type {
   BentoMemberFunnelResult,
@@ -78,6 +103,12 @@ import type { UpdateVoucherDefinitionDto } from './dto/update-voucher-definition
 import type { UpdateVoucherPushRuleDto } from './dto/update-voucher-push-rule.dto';
 import type { CreatePerksCampaignRuleDto } from './dto/create-perks-campaign-rule.dto';
 import type { UpdatePerksCampaignRuleDto } from './dto/update-perks-campaign-rule.dto';
+import { dataDir } from '../config/data-dir';
+import {
+  NON_REVENUE_ORDER_STATUSES,
+  ORDER_STATUS,
+  OPEN_ORDER_STATUSES,
+} from '../orders/order-status';
 
 function dtoHas<T extends object>(dto: T, key: keyof T): boolean {
   return Object.prototype.hasOwnProperty.call(dto, key);
@@ -241,6 +272,25 @@ function validatePerksCampaignRuleFields(input: {
   }
 }
 
+/**
+ * Inclusive yyyy-mm-dd range over a timestamp column. The upper bound is
+ * pushed to the end of that day, so "to: 2026-09-26" includes the 26th
+ * rather than stopping at its midnight.
+ */
+function dateRangeFilter(
+  from?: string,
+  to?: string,
+): Prisma.DateTimeFilter | null {
+  const range: Prisma.DateTimeFilter = {};
+  if (from) range.gte = new Date(`${from}T00:00:00.000Z`);
+  if (to) {
+    range.lt = new Date(
+      new Date(`${to}T00:00:00.000Z`).getTime() + 24 * 60 * 60 * 1000,
+    );
+  }
+  return Object.keys(range).length > 0 ? range : null;
+}
+
 @Injectable()
 export class AdminService {
   constructor(
@@ -252,9 +302,11 @@ export class AdminService {
     private readonly phoneNormalizer: PhoneNormalizerService,
     private readonly reportingSettings: ReportingSettingsService,
     private readonly payments: PaymentsService,
+    private readonly paymentsSettings: PaymentsSettingsService,
     private readonly customers: CustomersService,
     private readonly adminAuth: AdminAuthService,
     private readonly bentoSettings: BentoSettingsService,
+    private readonly birthdayGate: BirthdayGateService,
   ) {}
 
   /** Configured sales reporting cutoff (UTC midnight) or null when unset. */
@@ -266,6 +318,43 @@ export class AdminService {
   private clampFrom(from: Date): Date {
     const floor = this.salesFloor();
     return floor && floor.getTime() > from.getTime() ? floor : from;
+  }
+
+  /** Effective PAYMENTS_DEMO_MODE value read the same way PaymentsService reads it, ignoring any override. */
+  private paymentsDemoModeEnvDefault(): boolean {
+    const v = this.config
+      .get<string>('PAYMENTS_DEMO_MODE')
+      ?.trim()
+      .toLowerCase();
+    return v === 'true' || v === '1' || v === 'yes';
+  }
+
+  getPaymentsDemoMode() {
+    const override = this.paymentsSettings.getDemoModeOverride();
+    const envDefault = this.paymentsDemoModeEnvDefault();
+    return {
+      override,
+      envDefault,
+      effective: override ?? envDefault,
+    };
+  }
+
+  async setPaymentsDemoMode(
+    dto: UpdatePaymentsDemoModeDto,
+    auth: AdminAuthState,
+  ) {
+    const before = this.paymentsSettings.getDemoModeOverride();
+    const next = this.paymentsSettings.setSettings({
+      demoModeOverride: dto.enabled ?? null,
+    });
+    await this.audit.log({
+      ...auditActorBase(auth),
+      action: 'payments.demo_mode_toggled',
+      entityType: 'payments_settings',
+      beforeValue: { demoModeOverride: before } as object,
+      afterValue: { demoModeOverride: next.demoModeOverride } as object,
+    });
+    return this.getPaymentsDemoMode();
   }
 
   private buildCustomerWhere(
@@ -280,6 +369,16 @@ export class AdminService {
         { displayName: { contains: s, mode: 'insensitive' } },
         { email: { contains: s, mode: 'insensitive' } },
       ];
+      // A phone typed with spaces/dashes or in local form ("012-345 6789")
+      // must still find "+60123456789".
+      const digits = s.replace(/\D/g, '');
+      if (digits.length >= 6 && digits !== s) {
+        or.push({ phoneE164: { contains: digits } });
+      }
+      const region = this.config.get<string>('PHONE_DEFAULT_REGION') || 'MY';
+      for (const e164 of phoneCandidates(s, region)) {
+        or.push({ phoneE164: e164 });
+      }
       if (
         /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
           s,
@@ -290,9 +389,63 @@ export class AdminService {
       parts.push({ OR: or });
     }
 
+    // Per-column filters from the admin grid. Each narrows a single column,
+    // unlike `search` above which spans phone/name/email.
+    if (q.name?.trim()) {
+      parts.push({
+        displayName: { contains: q.name.trim(), mode: 'insensitive' },
+      });
+    }
+    if (q.phone?.trim()) {
+      parts.push({
+        phoneE164: { contains: q.phone.trim(), mode: 'insensitive' },
+      });
+    }
+    if (q.email?.trim()) {
+      parts.push({ email: { contains: q.email.trim(), mode: 'insensitive' } });
+    }
+
     if (q.status) parts.push({ status: q.status });
-    if (q.memberTier) parts.push({ memberTier: q.memberTier });
+    if (q.memberTier) {
+      const range = tierPointsRange(q.memberTier.trim().toLowerCase());
+      parts.push(
+        range
+          ? { wallet: { lifetimeEarnedPoints: range } }
+          : { memberTier: q.memberTier },
+      );
+    }
     if (q.signupSource) parts.push({ signupSource: q.signupSource });
+
+    if (q.minSpentCents != null || q.maxSpentCents != null) {
+      const range: Prisma.IntFilter = {};
+      if (q.minSpentCents != null) range.gte = q.minSpentCents;
+      if (q.maxSpentCents != null) range.lte = q.maxSpentCents;
+      parts.push({ storedWallet: { lifetimeSpentCents: range } });
+    }
+
+    const joined = dateRangeFilter(q.joinedFrom, q.joinedTo);
+    if (joined) parts.push({ createdAt: joined });
+
+    // "Never signed in" is a different question from a date range, so it wins
+    // when both are sent (the grid disables the range while it is ticked).
+    if (q.neverLoggedIn === true) {
+      parts.push({ lastLoginAt: null });
+    } else if (q.neverLoggedIn === false) {
+      parts.push({ lastLoginAt: { not: null } });
+    } else {
+      const lastLogin = dateRangeFilter(q.lastLoginFrom, q.lastLoginTo);
+      if (lastLogin) parts.push({ lastLoginAt: lastLogin });
+    }
+
+    if (q.marketingConsent != null) {
+      parts.push({ marketingConsent: q.marketingConsent });
+    }
+
+    if (q.hasEmail === true) {
+      parts.push({ NOT: { email: null }, email: { not: '' } });
+    } else if (q.hasEmail === false) {
+      parts.push({ OR: [{ email: null }, { email: '' }] });
+    }
 
     if (q.tag?.trim()) {
       const tags = q.tag
@@ -313,6 +466,22 @@ export class AdminService {
       parts.push({ vouchers: { some: { status: 'ISSUED' } } });
     } else if (q.hasActiveVoucher === false) {
       parts.push({ NOT: { vouchers: { some: { status: 'ISSUED' } } } });
+    }
+
+    // Purchase activity, and the state of the three automatic award vouchers.
+    if (q.activity) {
+      parts.push(
+        activityWhere(q.activity, q.activeDays ?? DEFAULT_ACTIVE_DAYS),
+      );
+    }
+    if (q.welcomeVoucher) {
+      parts.push(awardFilterWhere('welcome', q.welcomeVoucher));
+    }
+    if (q.birthdayVoucher) {
+      parts.push(awardFilterWhere('birthday', q.birthdayVoucher));
+    }
+    if (q.referralVoucher) {
+      parts.push(awardFilterWhere('referral', q.referralVoucher));
     }
 
     if (!parts.length) return {};
@@ -366,8 +535,19 @@ export class AdminService {
       this.prisma.customer.count({ where }),
     ]);
 
+    const activeDays = query.activeDays ?? DEFAULT_ACTIVE_DAYS;
+    const engagement = await loadEngagement(
+      this.prisma,
+      items.map((c) => c.id),
+      activeDays,
+    );
+
     return {
+      activeDays,
       items: items.map((c) => ({
+        lastPurchaseAt: engagement.get(c.id)?.lastPurchaseAt ?? null,
+        activity: engagement.get(c.id)?.activity ?? 'never',
+        awards: engagement.get(c.id)?.awards,
         id: c.id,
         phoneE164: c.phoneE164,
         status: c.status,
@@ -377,7 +557,7 @@ export class AdminService {
         gender: c.gender,
         preferredStore: c.preferredStore,
         signupSource: c.signupSource,
-        memberTier: c.memberTier,
+        memberTier: tierForPoints(c.wallet?.lifetimeEarnedPoints ?? 0),
         marketingConsent: c.marketingConsent,
         tags: c.tags,
         lastLoginAt: c.lastLoginAt,
@@ -394,6 +574,56 @@ export class AdminService {
       pageSize: take,
       total,
     };
+  }
+
+  /**
+   * How many signed-up members are still buying, for the glance at the top of
+   * the member list. Counts activated members only: someone who never set a PIN
+   * is not yet a member, so they are neither active nor lapsed.
+   */
+  async customerActivitySummary(activeDays = DEFAULT_ACTIVE_DAYS) {
+    const days = Math.min(Math.max(Math.floor(activeDays) || 0, 1), 3650);
+    const members: Prisma.CustomerWhereInput = { status: 'ACTIVE' };
+    const [active, lapsed, never] = await this.prisma.$transaction([
+      this.prisma.customer.count({
+        where: { AND: [members, activityWhere('active', days)] },
+      }),
+      this.prisma.customer.count({
+        where: { AND: [members, activityWhere('lapsed', days)] },
+      }),
+      this.prisma.customer.count({
+        where: { AND: [members, activityWhere('never', days)] },
+      }),
+    ]);
+    return {
+      activeDays: days,
+      active,
+      lapsed,
+      never,
+      total: active + lapsed + never,
+    };
+  }
+
+  /**
+   * Ids of every member matching the grid's filters, for acting on the whole
+   * filtered set (e.g. a win-back voucher) rather than one page of it. Capped so
+   * a careless "everyone" cannot build an unbounded list.
+   */
+  async listCustomerIds(
+    query: AdminListCustomersQueryDto,
+  ): Promise<{ ids: string[]; total: number; capped: boolean }> {
+    const where = this.buildCustomerWhere(query);
+    const cap = 20_000;
+    const [rows, total] = await this.prisma.$transaction([
+      this.prisma.customer.findMany({
+        where,
+        select: { id: true },
+        orderBy: { createdAt: 'desc' },
+        take: cap,
+      }),
+      this.prisma.customer.count({ where }),
+    ]);
+    return { ids: rows.map((r) => r.id), total, capped: total > cap };
   }
 
   /**
@@ -429,11 +659,19 @@ export class AdminService {
       orderBy,
       take: 50_000,
       include: {
-        wallet: { select: { pointsCached: true } },
+        wallet: {
+          select: { pointsCached: true, lifetimeEarnedPoints: true },
+        },
         storedWallet: { select: { lifetimeSpentCents: true } },
         _count: { select: { referredMembers: true } },
       },
     });
+
+    const engagement = await loadEngagement(
+      this.prisma,
+      items.map((c) => c.id),
+      query.activeDays ?? DEFAULT_ACTIVE_DAYS,
+    );
 
     const iso = (d: Date | null | undefined) => (d ? d.toISOString() : '');
     const records = items.map((c) => ({
@@ -441,13 +679,20 @@ export class AdminService {
       name: c.displayName ?? '',
       email: c.email ?? '',
       status: c.status,
-      member_tier: c.memberTier,
+      activity: engagement.get(c.id)?.activity ?? 'never',
+      last_purchase_at: iso(engagement.get(c.id)?.lastPurchaseAt),
+      welcome_voucher: engagement.get(c.id)?.awards.welcome ?? 'none',
+      birthday_voucher: engagement.get(c.id)?.awards.birthday ?? 'none',
+      referral_vouchers_earned:
+        engagement.get(c.id)?.awards.referral.earned ?? 0,
+      referral_vouchers_used: engagement.get(c.id)?.awards.referral.used ?? 0,
+      member_tier: tierForPoints(c.wallet?.lifetimeEarnedPoints ?? 0),
       signup_source: c.signupSource,
       marketing_consent: c.marketingConsent ? 'yes' : 'no',
       points_balance: c.wallet?.pointsCached ?? 0,
-      lifetime_spent_rm: ((c.storedWallet?.lifetimeSpentCents ?? 0) / 100).toFixed(
-        2,
-      ),
+      lifetime_spent_rm: (
+        (c.storedWallet?.lifetimeSpentCents ?? 0) / 100
+      ).toFixed(2),
       referrals_made: c._count.referredMembers,
       tags: (c.tags ?? []).join('; '),
       birthday: c.birthday ? c.birthday.toISOString().slice(0, 10) : '',
@@ -464,6 +709,12 @@ export class AdminService {
         'name',
         'email',
         'status',
+        'activity',
+        'last_purchase_at',
+        'welcome_voucher',
+        'birthday_voucher',
+        'referral_vouchers_earned',
+        'referral_vouchers_used',
         'member_tier',
         'signup_source',
         'marketing_consent',
@@ -565,7 +816,12 @@ export class AdminService {
     const loginPinHash = await bcrypt.hash(pin, 12);
     await this.prisma.customer.update({
       where: { id },
-      data: { loginPinHash },
+      data: {
+        loginPinHash,
+        ...(customer.status === CustomerStatus.DRAFT
+          ? { status: CustomerStatus.ACTIVE }
+          : {}),
+      },
     });
 
     await this.audit.log({
@@ -577,6 +833,41 @@ export class AdminService {
     });
 
     return { pin };
+  }
+
+  /**
+   * Admin-assisted login rescue, the other way: remove the member's login PIN.
+   * Nothing secret has to be read out. The member's next sign-in goes through
+   * the WhatsApp code, which lets them choose a new PIN themselves (the same
+   * path as a brand-new account, and as "Forgot PIN").
+   */
+  async clearCustomerLoginPin(
+    id: string,
+    auth: AdminAuthState,
+  ): Promise<{ cleared: boolean }> {
+    const customer = await this.prisma.customer.findUnique({ where: { id } });
+    if (!customer) {
+      throw new NotFoundException({
+        code: 'CUSTOMER_NOT_FOUND',
+        message: 'Member not found',
+      });
+    }
+    if (!customer.loginPinHash) return { cleared: false };
+
+    await this.prisma.customer.update({
+      where: { id },
+      data: { loginPinHash: null },
+    });
+
+    await this.audit.log({
+      ...auditActorBase(auth),
+      action: 'customer.login_pin_cleared_by_admin',
+      entityType: 'customer',
+      entityId: id,
+      metadata: { phoneE164: customer.phoneE164 },
+    });
+
+    return { cleared: true };
   }
 
   /**
@@ -726,7 +1017,6 @@ export class AdminService {
         gender: dto.gender ?? undefined,
         preferredStore: dto.preferredStore ?? undefined,
         signupSource: dto.signupSource ?? undefined,
-        memberTier: dto.memberTier ?? undefined,
         marketingConsent: dto.marketingConsent ?? undefined,
         notes: dto.notes ?? undefined,
         tags: dto.tags !== undefined ? { set: dto.tags } : undefined,
@@ -784,10 +1074,17 @@ export class AdminService {
 
   async listLoyaltyLedger(
     limit = 50,
-    filters: { search?: string; reason?: string; referenceType?: string } = {},
+    filters: {
+      search?: string;
+      reason?: string;
+      referenceType?: string;
+      customerId?: string;
+    } = {},
   ) {
     const take = Math.min(Math.max(limit, 1), 500);
     const where: Prisma.LoyaltyLedgerEntryWhereInput = {};
+    if (filters.customerId?.trim())
+      where.customerId = filters.customerId.trim();
     const digits = (filters.search ?? '').replace(/\D/g, '');
     if (digits) where.customer = { phoneE164: { contains: digits } };
     if (filters.reason?.trim()) {
@@ -1323,7 +1620,7 @@ export class AdminService {
   // Mirrors the home-ad slide upload pattern in src/home-ads/home-ads.service.
 
   private voucherImagesDir(): string {
-    return resolve(process.cwd(), 'data', 'uploads', 'voucher-defs');
+    return dataDir('uploads', 'voucher-defs');
   }
 
   /**
@@ -1677,7 +1974,10 @@ export class AdminService {
         entityType: 'customer_voucher',
         entityId: voucherId,
         reason: dto.reason ?? null,
-        beforeValue: { status: row.status, voucherCode: row.definition.code } as object,
+        beforeValue: {
+          status: row.status,
+          voucherCode: row.definition.code,
+        } as object,
         afterValue: {
           status: updated.status,
           voucherCode: updated.definition.code,
@@ -1689,6 +1989,10 @@ export class AdminService {
 
     const row = await this.prisma.voucher.findFirst({
       where: { id: voucherId, customerId },
+      include: {
+        voucherCampaign: true,
+        customer: { select: { birthday: true, createdAt: true } },
+      },
     });
     if (!row) {
       throw new NotFoundException({
@@ -1696,6 +2000,17 @@ export class AdminService {
         message: 'Voucher not found for this member',
       });
     }
+    // Same rule as online checkout: a birthday voucher is only for the stretch
+    // around the member's birthday, and only once the account is old enough,
+    // whoever is redeeming it.
+    assertBirthdayVoucherUsable(
+      row.voucherCampaign,
+      {
+        birthday: row.customer.birthday,
+        memberSince: row.customer.createdAt,
+      },
+      await this.birthdayGate.getSettings(),
+    );
     if (
       row.status === VoucherLifecycleStatus.USED ||
       row.status === VoucherLifecycleStatus.VOID ||
@@ -1720,7 +2035,8 @@ export class AdminService {
     ) {
       throw new BadRequestException({
         code: 'VOUCHER_LOCKED',
-        message: 'Voucher is currently locked by an in-progress online checkout.',
+        message:
+          'Voucher is currently locked by an in-progress online checkout.',
       });
     }
 
@@ -1767,7 +2083,10 @@ export class AdminService {
       entityId: voucherId,
       reason: dto.reason ?? null,
       beforeValue: { status: row.status, voucherCode: row.code } as object,
-      afterValue: { status: updated?.status, voucherCode: updated?.code } as object,
+      afterValue: {
+        status: updated?.status,
+        voucherCode: updated?.code,
+      } as object,
       metadata: { customerId },
     });
     return updated;
@@ -2320,7 +2639,7 @@ export class AdminService {
     now: Date,
   ): Promise<SalesAnalyticsResult> {
     const trunc = bucket;
-    const paidStatusFilter = Prisma.sql`o.status NOT IN ('pending_payment', 'cancelled')`;
+    const paidStatusFilter = Prisma.sql`o.status NOT IN (${Prisma.join(NON_REVENUE_ORDER_STATUSES)})`;
 
     const bucketSeries = () => {
       if (trunc === 'week') {
@@ -2414,7 +2733,7 @@ export class AdminService {
       `,
       this.prisma.customerOrder.count({
         where: {
-          status: { notIn: ['pending_payment', 'cancelled', 'completed'] },
+          status: { in: OPEN_ORDER_STATUSES },
           placedAt: { gte: from, lt: to },
         },
       }),
@@ -2640,30 +2959,24 @@ export class AdminService {
       : Prisma.empty;
     const rangeFrom = this.clampFrom(from);
 
-    const [
-      totalMembers,
-      newMembers,
-      paidRow,
-      rangeRow,
-      regSeries,
-      paySeries,
-    ] = await Promise.all([
-      this.prisma.customer.count(),
-      this.prisma.customer.count({
-        where: { createdAt: { gte: from, lt: to } },
-      }),
-      this.prisma.$queryRaw<
-        { members: bigint; payments: bigint; gmv: bigint }[]
-      >`
+    const [totalMembers, newMembers, paidRow, rangeRow, regSeries, paySeries] =
+      await Promise.all([
+        this.prisma.customer.count(),
+        this.prisma.customer.count({
+          where: { createdAt: { gte: from, lt: to } },
+        }),
+        this.prisma.$queryRaw<
+          { members: bigint; payments: bigint; gmv: bigint }[]
+        >`
         SELECT COUNT(DISTINCT pi.customer_id)::bigint AS members,
                COUNT(*)::bigint AS payments,
                COALESCE(SUM(pi.amount_cents), 0)::bigint AS gmv
         FROM payment_intents pi
         WHERE ${bentoPaid} ${paidFloor}
       `,
-      this.prisma.$queryRaw<
-        { members: bigint; payments: bigint; gmv: bigint }[]
-      >`
+        this.prisma.$queryRaw<
+          { members: bigint; payments: bigint; gmv: bigint }[]
+        >`
         SELECT COUNT(DISTINCT pi.customer_id)::bigint AS members,
                COUNT(*)::bigint AS payments,
                COALESCE(SUM(pi.amount_cents), 0)::bigint AS gmv
@@ -2672,7 +2985,7 @@ export class AdminService {
           AND pi.updated_at >= ${rangeFrom}
           AND pi.updated_at < ${to}
       `,
-      this.prisma.$queryRaw<{ period_start: Date; cnt: bigint }[]>`
+        this.prisma.$queryRaw<{ period_start: Date; cnt: bigint }[]>`
         SELECT date_trunc(${truncUnit}, (c.created_at AT TIME ZONE 'UTC')) AS period_start,
                COUNT(*)::bigint AS cnt
         FROM customers c
@@ -2681,9 +2994,9 @@ export class AdminService {
         GROUP BY 1
         ORDER BY 1 ASC
       `,
-      this.prisma.$queryRaw<
-        { period_start: Date; cnt: bigint; gmv: bigint }[]
-      >`
+        this.prisma.$queryRaw<
+          { period_start: Date; cnt: bigint; gmv: bigint }[]
+        >`
         SELECT date_trunc(${truncUnit}, (pi.updated_at AT TIME ZONE 'UTC')) AS period_start,
                COUNT(*)::bigint AS cnt,
                COALESCE(SUM(pi.amount_cents), 0)::bigint AS gmv
@@ -2694,7 +3007,7 @@ export class AdminService {
         GROUP BY 1
         ORDER BY 1 ASC
       `,
-    ]);
+      ]);
 
     const paidMembers = Number(paidRow[0]?.members ?? 0n);
     const payingTransactions = Number(paidRow[0]?.payments ?? 0n);
@@ -2986,7 +3299,11 @@ export class AdminService {
     bucket: 'day' | 'week' | 'month';
     category: 'cake' | 'bento';
     now: Date;
-    seriesRows: { period_start: Date; order_count: bigint; gmv_cents: bigint }[];
+    seriesRows: {
+      period_start: Date;
+      order_count: bigint;
+      gmv_cents: bigint;
+    }[];
     topProducts: {
       product_id: string;
       name: string;
@@ -3112,12 +3429,245 @@ export class AdminService {
     return `···${p.slice(-4)}`;
   }
 
+  /** Search, order type, member and product filters shared by list and summary. */
+  private commerceOrderFilters(query: {
+    search?: string;
+    kind?: OrderKind;
+    customerId?: string;
+  }): Prisma.CustomerOrderWhereInput[] {
+    const parts: Prisma.CustomerOrderWhereInput[] = [];
+    const search = query.search ? searchWhere(query.search) : null;
+    if (search) parts.push(search);
+    if (query.kind) parts.push(kindWhere(query.kind));
+    if (query.customerId) parts.push({ customerId: query.customerId });
+    return parts;
+  }
+
+  /** placedAt range from yyyy-mm-dd shop days (inclusive). */
+  private placedRange(
+    from?: string,
+    to?: string,
+  ): Prisma.CustomerOrderWhereInput | null {
+    if (!from && !to) return null;
+    return { placedAt: shopDayRange(from, to) };
+  }
+
+  /**
+   * The Orders screen's totals strip and tab counts for a period: paid
+   * revenue (and the same length of time before it, for the comparison),
+   * paid orders, average order, and how many are still to make or collect.
+   */
+  async commerceOrdersSummary(query: AdminOrdersSummaryQueryDto) {
+    const filters = this.commerceOrderFilters(query);
+    const range = this.placedRange(query.from, query.to);
+    const where: Prisma.CustomerOrderWhereInput = {
+      AND: [...filters, ...(range ? [range] : [])],
+    };
+
+    const byStatus = await this.prisma.customerOrder.groupBy({
+      by: ['status'],
+      where,
+      _count: { _all: true },
+      _sum: { totalCents: true },
+    });
+    const count = (statuses: string[]) =>
+      byStatus
+        .filter((r) => statuses.includes(r.status))
+        .reduce((n, r) => n + r._count._all, 0);
+    // Revenue: paid and not refunded.
+    const revenueStatuses: string[] = [
+      ORDER_STATUS.PLACED,
+      ORDER_STATUS.PREPARING,
+      ORDER_STATUS.READY,
+      ORDER_STATUS.COMPLETED,
+    ];
+    const paidCents = byStatus
+      .filter((r) => revenueStatuses.includes(r.status))
+      .reduce((n, r) => n + (r._sum.totalCents ?? 0), 0);
+    const paidOrders = count(revenueStatuses);
+
+    // The same number of days just before `from`, for "+18% on last week".
+    let previousPaidCents: number | null = null;
+    if (query.from && query.to) {
+      const from = query.from.slice(0, 10);
+      const days =
+        Math.round(
+          (Date.parse(query.to.slice(0, 10)) - Date.parse(from)) / 86_400_000,
+        ) + 1;
+      const prev = await this.prisma.customerOrder.aggregate({
+        where: {
+          AND: [
+            ...filters,
+            { status: { in: revenueStatuses } },
+            {
+              placedAt: {
+                gte: shopDayRange(addDaysYmd(from, -days)).gte,
+                lt: shopDayRange(from).gte,
+              },
+            },
+          ],
+        },
+        _sum: { totalCents: true },
+      });
+      previousPaidCents = prev._sum.totalCents ?? 0;
+    }
+
+    const tabs = Object.fromEntries([
+      ['all', byStatus.reduce((n, r) => n + r._count._all, 0)],
+      ...Object.entries(TAB_STATUSES).map(([tab, statuses]) => [
+        tab,
+        count(statuses),
+      ]),
+    ]) as Record<OrderTab, number>;
+
+    return {
+      paidCents,
+      paidOrders,
+      averageCents: paidOrders > 0 ? Math.round(paidCents / paidOrders) : 0,
+      openOrders: count(OPEN_ORDER_STATUSES),
+      previousPaidCents,
+      tabs,
+    };
+  }
+
+  /**
+   * One order for the admin side panel: what was bought, how it is being
+   * fulfilled, each step's time, how it was paid, points earned, and whether
+   * it reached SalesPlay.
+   */
+  async getCommerceOrder(id: string) {
+    const o = await this.prisma.customerOrder.findUnique({
+      where: { id },
+      include: {
+        customer: {
+          select: { id: true, phoneE164: true, displayName: true, email: true },
+        },
+        lines: { orderBy: { id: 'asc' } },
+      },
+    });
+    if (!o) {
+      throw new NotFoundException({
+        code: 'ORDER_NOT_FOUND',
+        message: 'Order not found',
+      });
+    }
+    const [attempts, points] = await Promise.all([
+      this.prisma.paymentIntent.findMany({
+        where: {
+          purpose: 'shop_order',
+          metadata: { path: ['orderId'], equals: o.id },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 10,
+        select: { channelCode: true, status: true, updatedAt: true },
+      }),
+      this.prisma.loyaltyLedgerEntry.aggregate({
+        where: {
+          customerId: o.customerId,
+          referenceType: 'customer_order',
+          referenceId: o.id,
+          deltaPoints: { gt: 0 },
+        },
+        _sum: { deltaPoints: true },
+      }),
+    ]);
+    // A member may retry with another method: show the one that went through.
+    const payment =
+      attempts.find((a) => /SUCCEEDED|PAID/i.test(a.status)) ?? attempts[0];
+    return {
+      ...this.commerceOrderRow(o),
+      customerEmail: o.customer.email,
+      subtotalCents: o.lines.reduce((n, l) => n + l.unitPriceCents * l.qty, 0),
+      deliveryFeeCents: o.deliveryFeeCents,
+      earlyOrderDiscountCents: o.earlyOrderDiscountCents,
+      paidWithCreditsCents: o.paidWithCreditsCents,
+      rewardTitle: o.rewardTitle,
+      rewardPointsSpent: o.rewardPointsSpent,
+      cancelReason: o.cancelReason,
+      delivery: o.deliveryAddress
+        ? {
+            address: o.deliveryAddress,
+            contactName: o.deliveryContactName,
+            contactPhone: o.deliveryContactPhone,
+            arrangement: o.deliveryArrangement,
+          }
+        : null,
+      payment: payment
+        ? {
+            channel:
+              o.paidWithCreditsCents >= o.totalCents
+                ? 'CREDITS'
+                : payment.channelCode,
+            status: payment.status,
+            at: payment.updatedAt.toISOString(),
+          }
+        : o.paidWithCreditsCents > 0
+          ? { channel: 'CREDITS', status: 'SUCCEEDED', at: null }
+          : null,
+      pointsEarned: points._sum.deltaPoints ?? 0,
+      salesplay: o.salesplaySystemUniqueId
+        ? {
+            id: o.salesplaySystemUniqueId,
+            at: o.salesplaySyncedAt?.toISOString() ?? null,
+          }
+        : null,
+    };
+  }
+
+  /** One order as the admin list shows it. */
+  private commerceOrderRow(
+    o: Prisma.CustomerOrderGetPayload<{
+      include: {
+        customer: { select: { id: true; phoneE164: true; displayName: true } };
+        lines: true;
+      };
+    }>,
+  ) {
+    return {
+      id: o.id,
+      orderNumber: o.orderNumber,
+      placedAt: o.placedAt.toISOString(),
+      preparingAt: o.preparingAt?.toISOString() ?? null,
+      readyAt: o.readyAt?.toISOString() ?? null,
+      completedAt: o.completedAt?.toISOString() ?? null,
+      cancelledAt: o.cancelledAt?.toISOString() ?? null,
+      totalCents: o.totalCents,
+      status: o.status,
+      kind: orderKind(o),
+      scheduledDate: o.scheduledDate?.toISOString().slice(0, 10) ?? null,
+      scheduledSlot: o.scheduledSlot,
+      fulfillmentSummary: this.fulfillmentSummaryStrings(o.fulfillmentSummary),
+      customerId: o.customer.id,
+      customerDisplayName: o.customer.displayName,
+      customerPhone: o.customer.phoneE164,
+      customerPhoneMasked: this.maskOrderPhone(o.customer.phoneE164),
+      lineCount: o.lines.length,
+      lines: o.lines.map((l) => ({
+        id: l.id,
+        productId: l.productId,
+        name: l.name,
+        variantLabel: l.variantLabel,
+        unitPriceCents: l.unitPriceCents,
+        qty: l.qty,
+      })),
+    };
+  }
+
   async listCommerceOrders(query: AdminListOrdersQueryDto) {
     const take = Math.min(Math.max(query.limit ?? 100, 1), 200);
     const where: Prisma.CustomerOrderWhereInput = {};
+    const extra = this.commerceOrderFilters(query);
+    if (extra.length > 0) where.AND = extra;
     const st = query.status ?? 'all';
-    if (st === 'placed') where.status = 'placed';
-    else if (st === 'completed') where.status = 'completed';
+    if (query.tab && query.tab !== 'all') {
+      where.status = { in: TAB_STATUSES[query.tab] };
+    } else if (st === 'placed') where.status = { in: OPEN_ORDER_STATUSES };
+    else if (st === 'completed') where.status = ORDER_STATUS.COMPLETED;
+
+    if (query.dayZone === 'shop') {
+      const range = this.placedRange(query.from, query.to);
+      if (range) where.AND = [...extra, range];
+    }
 
     const parseDayStart = (iso: string) =>
       iso.length >= 10
@@ -3131,13 +3681,17 @@ export class AdminService {
       return d;
     };
 
-    const from = query.from ? parseDayStart(query.from) : undefined;
-    const toEx = query.to ? parseDayExclusiveEnd(query.to) : undefined;
+    const legacyDays = query.dayZone !== 'shop';
+    const from =
+      legacyDays && query.from ? parseDayStart(query.from) : undefined;
+    const toEx =
+      legacyDays && query.to ? parseDayExclusiveEnd(query.to) : undefined;
 
     if (from || toEx) {
       if (query.dateField === 'completed' && st === 'completed') {
         where.AND = [
-          { status: 'completed' },
+          ...extra,
+          { status: ORDER_STATUS.COMPLETED },
           {
             OR: [
               {
@@ -3192,39 +3746,25 @@ export class AdminService {
     else if (sort === 'completed_desc') orderBy = { completedAt: 'desc' };
     else if (sort === 'completed_asc') orderBy = { completedAt: 'asc' };
 
-    const rows = await this.prisma.customerOrder.findMany({
-      where,
-      orderBy,
-      take,
-      include: {
-        customer: { select: { id: true, phoneE164: true, displayName: true } },
-        lines: { orderBy: { id: 'asc' } },
-      },
-    });
+    const [rows, total] = await Promise.all([
+      this.prisma.customerOrder.findMany({
+        where,
+        orderBy,
+        take,
+        include: {
+          customer: {
+            select: { id: true, phoneE164: true, displayName: true },
+          },
+          lines: { orderBy: { id: 'asc' } },
+        },
+      }),
+      this.prisma.customerOrder.count({ where }),
+    ]);
 
     return {
-      orders: rows.map((o) => ({
-        id: o.id,
-        orderNumber: o.orderNumber,
-        placedAt: o.placedAt.toISOString(),
-        completedAt: o.completedAt?.toISOString() ?? null,
-        totalCents: o.totalCents,
-        status: o.status,
-        fulfillmentSummary: this.fulfillmentSummaryStrings(
-          o.fulfillmentSummary,
-        ),
-        customerDisplayName: o.customer.displayName,
-        customerPhoneMasked: this.maskOrderPhone(o.customer.phoneE164),
-        lineCount: o.lines.length,
-        lines: o.lines.map((l) => ({
-          id: l.id,
-          productId: l.productId,
-          name: l.name,
-          variantLabel: l.variantLabel,
-          unitPriceCents: l.unitPriceCents,
-          qty: l.qty,
-        })),
-      })),
+      orders: rows.map((o) => this.commerceOrderRow(o)),
+      /** Matching orders in all, not just the ones returned. */
+      total,
     };
   }
 
@@ -3384,7 +3924,11 @@ export class AdminService {
       entityId: updated.id,
       metadata: { previousStatus: sub.status } as object,
     });
-    return { id: updated.id, status: updated.status, alreadyRefunded: false as const };
+    return {
+      id: updated.id,
+      status: updated.status,
+      alreadyRefunded: false as const,
+    };
   }
 
   /**

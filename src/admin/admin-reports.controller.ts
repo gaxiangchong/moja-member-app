@@ -29,8 +29,13 @@ import { UnifiedTransactionsQueryDto } from './dto/unified-transactions-query.dt
 import { BentoOrdersReportService } from '../bento/bento-orders-report.service';
 import { BentoService } from '../bento/bento.service';
 import { BentoScheduleDto } from '../bento/dto/bento-subscription.dto';
+import { SalesplayLiveSyncService } from '../salesplay/salesplay-live-sync.service';
 import { SalesplayPullService } from '../salesplay/salesplay-pull.service';
 import { FinanceReportService } from './finance-report.service';
+import { CustomerReportsService } from './customer-reports.service';
+import { PointsProvenanceService } from './points-provenance.service';
+import { RepeatPurchaseService } from './repeat-purchase.service';
+import { MemberSpendService } from './member-spend.service';
 
 @Controller('admin/reports')
 @UseGuards(AdminAuthGuard, AdminPermissionsGuard)
@@ -40,8 +45,34 @@ export class AdminReportsController {
     private readonly bentoOrdersReport: BentoOrdersReportService,
     private readonly bento: BentoService,
     private readonly salesplayPull: SalesplayPullService,
+    private readonly salesplayLiveSync: SalesplayLiveSyncService,
     private readonly finance: FinanceReportService,
+    private readonly memberSpend: MemberSpendService,
+    private readonly customerReports: CustomerReportsService,
+    private readonly repeatPurchase: RepeatPurchaseService,
+    private readonly pointsProvenance: PointsProvenanceService,
   ) {}
+
+  /** Where members' points came from, and which have no purchase behind them. */
+  @Get('customers/points-provenance')
+  @RequirePermissions(P.REPORT_VIEW, P.LOYALTY_READ)
+  pointsProvenanceReport() {
+    return this.pointsProvenance.report();
+  }
+
+  /** Whether members come back: repeat rate, how long they take, and by signup month. */
+  @Get('customers/repeat')
+  @RequirePermissions(P.REPORT_VIEW, P.CUSTOMER_READ)
+  repeatPurchaseReport() {
+    return this.repeatPurchase.report();
+  }
+
+  /** How spend is spread, which channels members buy through, and who a campaign can reach. */
+  @Get('customers')
+  @RequirePermissions(P.REPORT_VIEW, P.CUSTOMER_READ)
+  customerReport() {
+    return this.customerReports.report();
+  }
 
   /**
    * Consolidated cross-channel finance overview (POS + online shop + bento):
@@ -77,11 +108,17 @@ export class AdminReportsController {
     return payload;
   }
 
-  /** SalesPlay POS ingest health for the finance dashboard sync panel. */
+  /**
+   * SalesPlay POS ingest health for the admin sync panels: webhook and pull
+   * times, the live receipt refresh interval, and the last receipt received.
+   */
   @Get('pos/sync-health')
   @RequirePermissions(P.REPORT_VIEW)
-  posSyncHealth() {
-    return this.salesplayPull.getSyncHealth();
+  async posSyncHealth() {
+    return {
+      ...(await this.salesplayPull.getSyncHealth()),
+      live: this.salesplayLiveSync.getStatus(),
+    };
   }
 
   /**
@@ -95,6 +132,41 @@ export class AdminReportsController {
     return body.mode === 'backfill'
       ? this.salesplayPull.backfill()
       : this.salesplayPull.reconcile();
+  }
+
+  /**
+   * Preview linking in-store receipts stored without a member: how many would
+   * link, the points they would earn, and which customers still can't be found.
+   * Changes nothing.
+   */
+  @Get('pos/relink-receipts')
+  @RequirePermissions(P.REPORT_VIEW)
+  previewRelinkReceipts() {
+    return this.salesplayPull.relinkUnmatchedReceipts(true);
+  }
+
+  /** Link those receipts to their members and award the points they missed. */
+  @Post('pos/relink-receipts')
+  @RequirePermissions(P.REPORT_VIEW, P.LOYALTY_ADJUST)
+  relinkReceipts() {
+    return this.salesplayPull.relinkUnmatchedReceipts(false);
+  }
+
+  /**
+   * Preview repairing members' lifetime spend: how many stored totals disagree
+   * with the orders and receipts behind them, and by how much. Changes nothing.
+   */
+  @Get('member-spend/recalc')
+  @RequirePermissions(P.REPORT_VIEW)
+  previewMemberSpendRecalc() {
+    return this.memberSpend.recalculate(true);
+  }
+
+  /** Writes each member's lifetime spend back to what they actually spent. */
+  @Post('member-spend/recalc')
+  @RequirePermissions(P.REPORT_VIEW, P.CUSTOMER_WRITE_PROFILE)
+  recalcMemberSpend() {
+    return this.memberSpend.recalculate(false);
   }
 
   @Get('dashboard')

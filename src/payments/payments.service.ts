@@ -20,9 +20,13 @@ import {
   discountCentsFromRebate,
   loadDefinitionDiscountMap,
 } from '../rewards/voucher-definition-discount.util';
+import { bonusForTopUp } from '../wallet/topup-settings';
+import { WalletTopUpSettingsService } from '../wallet/topup-settings.service';
 import { WalletService } from '../wallet/wallet.service';
+import { PaymentsSettingsService } from './payments-settings.service';
 import type { XenditPaymentRequestResponse } from './xendit-api.service';
 import { XenditApiService } from './xendit-api.service';
+import { ORDER_STATUS } from '../orders/order-status';
 
 @Injectable()
 export class PaymentsService {
@@ -47,6 +51,8 @@ export class PaymentsService {
     private readonly rewardsWorkflow: RewardsWorkflowService,
     private readonly receiptEmail: ReceiptEmailService,
     private readonly bentoVoucher: BentoVoucherService,
+    private readonly paymentsSettings: PaymentsSettingsService,
+    private readonly walletTopUpSettings: WalletTopUpSettingsService,
   ) {}
 
   private memberPublicBase(): string {
@@ -74,6 +80,8 @@ export class PaymentsService {
 
   /** When true, checkout skips Xendit; client completes via demo endpoints. */
   paymentsDemoModeEnabled(): boolean {
+    const override = this.paymentsSettings.getDemoModeOverride();
+    if (override !== null) return override;
     const v = this.config
       .get<string>('PAYMENTS_DEMO_MODE')
       ?.trim()
@@ -88,6 +96,16 @@ export class PaymentsService {
       ?.trim()
       .toLowerCase();
     return v === 'true' || v === '1' || v === 'yes';
+  }
+
+  /**
+   * True when no real money moves: demo mode, or a Xendit test (development)
+   * key. The member app shows a small "test" note only in this case.
+   */
+  paymentsTestMode(): boolean {
+    if (this.paymentsDemoModeEnabled()) return true;
+    const key = this.config.get<string>('XENDIT_SECRET_KEY')?.trim() ?? '';
+    return key.startsWith('xnd_development_');
   }
 
   private isDemoMode(): boolean {
@@ -270,6 +288,15 @@ export class PaymentsService {
     });
   }
 
+  /**
+   * What the member's top-up screen offers: whether top-ups are open, the
+   * allowed range, the bonus tiers, and whether payments are in demo mode.
+   */
+  async getWalletTopUpOptions() {
+    const settings = await this.walletTopUpSettings.getSettings();
+    return { ...settings, demoMode: this.isDemoMode() };
+  }
+
   async createWalletTopUpSession(
     customerId: string,
     amountCents: number,
@@ -281,6 +308,55 @@ export class PaymentsService {
         message:
           'amountCents must be at least 100 (minimum 1.00 in major currency units).',
       });
+    }
+
+    const settings = await this.walletTopUpSettings.getSettings();
+    if (!settings.enabled) {
+      throw new BadRequestException({
+        code: 'WALLET_TOPUP_DISABLED',
+        message: 'Credit top-ups are not available right now.',
+      });
+    }
+    if (
+      amountCents < settings.minTopUpCents ||
+      amountCents > settings.maxTopUpCents
+    ) {
+      throw new BadRequestException({
+        code: 'WALLET_TOPUP_OUT_OF_RANGE',
+        message: `Top up between RM${(settings.minTopUpCents / 100).toFixed(2)} and RM${(settings.maxTopUpCents / 100).toFixed(2)}.`,
+      });
+    }
+    // Decided now and stored on the payment, so a later change to the offer
+    // cannot change what this payment earns — it is what the member was shown.
+    const bonusCents = bonusForTopUp(amountCents, settings.tiers);
+
+    if (this.isDemoMode()) {
+      const demoReference = randomUUID();
+      await this.prisma.paymentIntent.create({
+        data: {
+          customerId,
+          referenceId: demoReference,
+          purpose: 'wallet_topup',
+          amountCents,
+          bonusCents,
+          currency: 'MYR',
+          country: 'MY',
+          channelCode: 'DEMO',
+          status: 'PENDING',
+        },
+      });
+      return {
+        demoMode: true as const,
+        referenceId: demoReference,
+        paymentRequestId: null,
+        status: 'PENDING',
+        redirectUrl: null,
+        channelCode: 'DEMO',
+        country: 'MY',
+        currency: 'MYR',
+        amountCents,
+        bonusCents,
+      };
     }
 
     const country =
@@ -331,6 +407,7 @@ export class PaymentsService {
         referenceId,
         purpose: 'wallet_topup',
         amountCents,
+        bonusCents,
         currency,
         country,
         channelCode,
@@ -347,6 +424,7 @@ export class PaymentsService {
     const redirectUrl = this.xendit.extractRedirectUrl(xenditResponse);
 
     return {
+      demoMode: false as const,
       referenceId,
       paymentRequestId,
       status: apiStatus,
@@ -355,6 +433,48 @@ export class PaymentsService {
       country,
       currency,
       amountCents,
+      bonusCents,
+    };
+  }
+
+  /**
+   * Demo mode only: completes a top-up the way a successful payment would, so
+   * the whole flow — credit, bonus, receipt — can be tried without Xendit.
+   */
+  async completeDemoWalletTopUp(customerId: string, referenceId: string) {
+    if (!this.isDemoMode()) {
+      throw new BadRequestException({
+        code: 'DEMO_NOT_ENABLED',
+        message:
+          'Demo payment completion is disabled when PAYMENTS_DEMO_MODE is not true.',
+      });
+    }
+    const intent = await this.prisma.paymentIntent.findUnique({
+      where: { referenceId },
+    });
+    if (
+      !intent ||
+      intent.customerId !== customerId ||
+      intent.purpose !== 'wallet_topup'
+    ) {
+      throw new NotFoundException({
+        code: 'PAYMENT_INTENT_NOT_FOUND',
+        message: 'Payment intent not found.',
+      });
+    }
+    await this.creditWalletIfNeeded(
+      intent.id,
+      referenceId,
+      {} as XenditPaymentRequestResponse,
+    );
+    const done = await this.prisma.paymentIntent.findUniqueOrThrow({
+      where: { id: intent.id },
+    });
+    return {
+      referenceId,
+      status: done.status,
+      amountCents: done.amountCents,
+      bonusCents: done.bonusCents,
     };
   }
 
@@ -369,6 +489,7 @@ export class PaymentsService {
     voucherIdRaw?: string,
     rewardDefinitionIdRaw?: string,
     idempotencyKeyRaw?: string,
+    payWithCredits = false,
   ) {
     const voucherId = voucherIdRaw?.trim() || null;
     const rewardDefinitionId = rewardDefinitionIdRaw?.trim() || null;
@@ -376,6 +497,7 @@ export class PaymentsService {
     let voucherLockToken: string | null = null;
     let customerVoucherId: string | null = null;
     let rewardPointsCost: number | null = null;
+    let rewardTitle: string | null = null;
     const subtotalCents = this.computeSubtotal(dto);
 
     if (voucherId && rewardDefinitionId) {
@@ -395,6 +517,7 @@ export class PaymentsService {
       );
       discountCents = resolved.discountCents;
       rewardPointsCost = resolved.pointsCost;
+      rewardTitle = resolved.title;
     } else if (voucherId) {
       try {
         const lock = await this.rewardsWorkflow.validateAndLockVoucher({
@@ -406,10 +529,12 @@ export class PaymentsService {
           idempotencyKey,
         });
         voucherLockToken = lock.lockToken;
-        discountCents = await this.rewardsWorkflow.computeLockedVoucherDiscount({
-          lockToken: voucherLockToken,
-          subtotalCents,
-        });
+        discountCents = await this.rewardsWorkflow.computeLockedVoucherDiscount(
+          {
+            lockToken: voucherLockToken,
+            subtotalCents,
+          },
+        );
       } catch (err) {
         if (!(err instanceof NotFoundException)) throw err;
         const cv = await this.resolveCustomerVoucherDiscount(
@@ -422,8 +547,53 @@ export class PaymentsService {
       }
     }
 
+    // Whole cakes ordered far enough ahead: on top of any voucher, from what
+    // the cakes cost after it.
+    const earlyOrderDiscountCents =
+      await this.customers.earlyOrderDiscountCentsFor(dto, discountCents);
+    dto.earlyOrderDiscountCents = earlyOrderDiscountCents;
+    discountCents += earlyOrderDiscountCents;
+    if (earlyOrderDiscountCents > 0) {
+      // Staff and the member see it on the order, receipts included.
+      dto.fulfillmentSummary = [
+        ...(dto.fulfillmentSummary ?? []),
+        `Early order discount: −RM ${(earlyOrderDiscountCents / 100).toFixed(2)}`,
+      ];
+    }
+
     dto.discountCents = discountCents;
-    dto.totalCents = Math.max(0, subtotalCents - discountCents);
+    const goodsCents = Math.max(0, subtotalCents - discountCents);
+    dto.totalCents =
+      goodsCents + (await this.customers.shippingFeeCentsFor(dto, goodsCents));
+
+    /**
+     * Takes the reward's points as soon as the order exists, so the same points
+     * cannot be spent twice. They come back if the order is cancelled, refunded
+     * or never paid. If the balance turns out to be short, the order is dropped.
+     */
+    const holdReward = async (orderId: string) => {
+      if (!rewardDefinitionId || !rewardPointsCost) return;
+      try {
+        await this.loyalty.redeemRewardForOrder({
+          customerId,
+          orderId,
+          rewardId: rewardDefinitionId,
+          title: rewardTitle ?? 'Reward',
+          points: rewardPointsCost,
+        });
+      } catch (err) {
+        await this.customers
+          .abandonPendingOrder(orderId, 'Reward points unavailable')
+          .catch(() => undefined);
+        if (err instanceof BadRequestException) {
+          throw new BadRequestException({
+            code: 'INSUFFICIENT_POINTS',
+            message: 'Not enough points for this reward.',
+          });
+        }
+        throw err;
+      }
+    };
 
     const promoFinalize = async (orderId: string) => {
       await this.finalizeShopPromotions({
@@ -436,11 +606,22 @@ export class PaymentsService {
       });
     };
 
+    if (payWithCredits && dto.totalCents > 0) {
+      return this.payShopOrderWithCredits({
+        customerId,
+        dto,
+        promoFinalize,
+        holdReward,
+        voucherLockToken,
+      });
+    }
+
     if (this.isDemoMode()) {
       const order = await this.customers.createPendingMemberOrder(
         customerId,
         dto,
       );
+      await holdReward(order.id);
       await promoFinalize(order.id);
       return {
         demoMode: true as const,
@@ -457,6 +638,7 @@ export class PaymentsService {
         customerId,
         dto,
       );
+      await holdReward(order.id);
       await this.customers.finalizeShopOrderAfterPayment(order.id);
       await promoFinalize(order.id);
       const refreshed = await this.prisma.customerOrder.findUniqueOrThrow({
@@ -506,6 +688,7 @@ export class PaymentsService {
       customerId,
       dto,
     );
+    await holdReward(order.id);
     const referenceId = randomUUID();
     const base = this.memberPublicBase();
     const successUrl = `${base}/?tab=shop&shopPayment=success&orderNumber=${encodeURIComponent(String(order.orderNumber))}`;
@@ -521,7 +704,8 @@ export class PaymentsService {
     };
     if (voucherLockToken) paymentMetadata.voucherLockToken = voucherLockToken;
     if (voucherId) paymentMetadata.voucherId = voucherId;
-    if (customerVoucherId) paymentMetadata.customerVoucherId = customerVoucherId;
+    if (customerVoucherId)
+      paymentMetadata.customerVoucherId = customerVoucherId;
     if (rewardDefinitionId) {
       paymentMetadata.rewardDefinitionId = rewardDefinitionId;
       if (rewardPointsCost != null) {
@@ -529,17 +713,31 @@ export class PaymentsService {
       }
     }
 
-    const xenditResponse = await this.xendit.createPaymentRequest({
-      referenceId,
-      country,
-      currency,
-      requestAmount,
-      ...(paymentTokenId ? { paymentTokenId } : { channelCode }),
-      description: `Moja shop order #${order.orderNumber}`,
-      successReturnUrl: successUrl,
-      failureReturnUrl: failureUrl,
-      metadata: paymentMetadata,
-    });
+    const xenditResponse = await this.xendit
+      .createPaymentRequest({
+        referenceId,
+        country,
+        currency,
+        requestAmount,
+        ...(paymentTokenId ? { paymentTokenId } : { channelCode }),
+        description: `Moja shop order #${order.orderNumber}`,
+        successReturnUrl: successUrl,
+        failureReturnUrl: failureUrl,
+        metadata: paymentMetadata,
+      })
+      .catch(async (err: unknown) => {
+        // The payment never started: drop the order so its stock, voucher lock
+        // and reward points are given back now rather than after the timeout.
+        await this.customers
+          .abandonPendingOrder(order.id, 'Payment could not be started')
+          .catch(() => undefined);
+        if (voucherLockToken) {
+          await this.rewardsWorkflow
+            .releaseVoucherLock(voucherLockToken)
+            .catch(() => undefined);
+        }
+        throw err;
+      });
 
     const paymentRequestId =
       typeof xenditResponse.payment_request_id === 'string'
@@ -603,6 +801,133 @@ export class PaymentsService {
   }
 
   /**
+   * Pays a shop order entirely from the member's wallet credits — no Xendit
+   * step, and the order is placed straight away (works in demo mode too).
+   *
+   * Order of events, so nothing is ever lost half-way:
+   *  1. check the balance up front (a friendly error, before anything is held);
+   *  2. create the pending order (this reserves the day's stock);
+   *  3. debit the wallet and mark the order in ONE transaction;
+   *  4. place the order. If that fails the credits are returned and the
+   *     reservation released.
+   */
+  private async payShopOrderWithCredits(input: {
+    customerId: string;
+    dto: SubmitMemberOrderDto;
+    promoFinalize: (orderId: string) => Promise<void>;
+    holdReward: (orderId: string) => Promise<void>;
+    voucherLockToken: string | null;
+  }) {
+    const { customerId, dto, promoFinalize, holdReward, voucherLockToken } =
+      input;
+    const totalCents = dto.totalCents;
+    const releaseLock = async () => {
+      if (voucherLockToken) {
+        await this.rewardsWorkflow
+          .releaseVoucherLock(voucherLockToken)
+          .catch(() => undefined);
+      }
+    };
+
+    const summary = await this.wallet.getSummary(customerId);
+    if (summary.isFrozen) {
+      await releaseLock();
+      throw new BadRequestException({
+        code: 'WALLET_FROZEN',
+        message: 'Your credits are on hold. Please contact us.',
+      });
+    }
+    if (summary.currentWalletBalance < totalCents) {
+      await releaseLock();
+      throw new BadRequestException({
+        code: 'WALLET_INSUFFICIENT_BALANCE',
+        message: `You have RM ${(summary.currentWalletBalance / 100).toFixed(2)} in credits but this order is RM ${(totalCents / 100).toFixed(2)}. Top up, or pay another way.`,
+      });
+    }
+
+    let order: Awaited<
+      ReturnType<CustomersService['createPendingMemberOrder']>
+    >;
+    try {
+      order = await this.customers.createPendingMemberOrder(customerId, dto);
+    } catch (err) {
+      await releaseLock();
+      throw err;
+    }
+
+    try {
+      await holdReward(order.id);
+    } catch (err) {
+      await releaseLock();
+      throw err;
+    }
+
+    let debit: Awaited<ReturnType<WalletService['payOrderWithCredits']>>;
+    try {
+      debit = await this.wallet.payOrderWithCredits({
+        customerId,
+        orderId: order.id,
+        amountCents: totalCents,
+      });
+    } catch (err) {
+      // Most likely the balance changed since the check above.
+      await this.customers
+        .abandonPendingOrder(order.id, 'Credits payment failed')
+        .catch(() => undefined);
+      await releaseLock();
+      throw err;
+    }
+
+    try {
+      await this.customers.finalizeShopOrderAfterPayment(order.id);
+    } catch (err) {
+      this.logger.error(
+        `Placing credit-paid order ${order.id} failed; returning credits`,
+        err,
+      );
+      await this.wallet
+        .refundOrderCredits(order.id, 'Order could not be placed')
+        .catch((e) =>
+          this.logger.error(
+            `Credit refund FAILED for order ${order.id} — needs manual attention`,
+            e,
+          ),
+        );
+      await this.customers
+        .abandonPendingOrder(order.id, 'Order could not be placed')
+        .catch(() => undefined);
+      await releaseLock();
+      throw err;
+    }
+
+    // The order is real from here on — a promo bookkeeping hiccup must not
+    // undo a paid order.
+    await promoFinalize(order.id).catch((err) =>
+      this.logger.error(
+        `Promotion finalize failed for credit-paid order ${order.id}`,
+        err,
+      ),
+    );
+    void this.customers.addInterestTag(customerId, 'cake');
+
+    const refreshed = await this.prisma.customerOrder.findUniqueOrThrow({
+      where: { id: order.id },
+    });
+    return {
+      paidWithCredits: true as const,
+      order: {
+        id: refreshed.id,
+        orderNumber: refreshed.orderNumber,
+        placedAt: refreshed.placedAt.toISOString(),
+        status: refreshed.status,
+        totalCents: refreshed.totalCents,
+      },
+      creditsSpentCents: totalCents,
+      balanceCents: debit.balanceAfter,
+    };
+  }
+
+  /**
    * Bento subscription checkout via Xendit (or demo mode).
    */
   async createBentoSubscriptionCheckout(
@@ -630,7 +955,9 @@ export class PaymentsService {
       });
     }
     if (
-      subscriptions.some((subscription) => subscription.status !== 'PENDING_PAYMENT')
+      subscriptions.some(
+        (subscription) => subscription.status !== 'PENDING_PAYMENT',
+      )
     ) {
       throw new BadRequestException({
         code: 'BENTO_NOT_PENDING',
@@ -736,10 +1063,7 @@ export class PaymentsService {
     }
 
     if (apiStatus === 'SUCCEEDED') {
-      await this.applyBentoSubscriptionFromXendit(
-        referenceId,
-        xenditResponse,
-      );
+      await this.applyBentoSubscriptionFromXendit(referenceId, xenditResponse);
     }
 
     const redirectUrl = this.xendit.extractRedirectUrl(xenditResponse);
@@ -832,7 +1156,7 @@ export class PaymentsService {
         message: 'Order not found',
       });
     }
-    if (order.status !== 'pending_payment') {
+    if (order.status !== ORDER_STATUS.PENDING_PAYMENT) {
       throw new BadRequestException({
         code: 'ORDER_NOT_PENDING',
         message: 'Order is not awaiting payment.',
@@ -903,7 +1227,10 @@ export class PaymentsService {
           } else if (intent.purpose === 'shop_order') {
             await this.applyShopOrderFromXendit(intent.referenceId, data);
           } else if (intent.purpose === 'bento_subscription') {
-            await this.applyBentoSubscriptionFromXendit(intent.referenceId, data);
+            await this.applyBentoSubscriptionFromXendit(
+              intent.referenceId,
+              data,
+            );
           }
           const refreshed = await this.prisma.paymentIntent.findUnique({
             where: { referenceId: trimmed },
@@ -941,6 +1268,8 @@ export class PaymentsService {
       channelCode: intent.channelCode,
       currency: intent.currency,
       amountCents: intent.amountCents,
+      /** Top-ups: the bonus credit that comes with it, so the app can say so. */
+      bonusCents: intent.bonusCents,
       orderId,
       orderNumber,
       updatedAt: intent.updatedAt.toISOString(),
@@ -952,7 +1281,9 @@ export class PaymentsService {
    * latest status from Xendit and finalize it. Lets a member schedule pickups
    * right after paying even when the webhook hasn't arrived (test/local).
    */
-  async reconcileBentoSubscriptionPayment(subscriptionId: string): Promise<void> {
+  async reconcileBentoSubscriptionPayment(
+    subscriptionId: string,
+  ): Promise<void> {
     const sub = await this.prisma.bentoSubscription.findUnique({
       where: { id: subscriptionId },
       select: { paymentIntentId: true },
@@ -1018,7 +1349,9 @@ export class PaymentsService {
     } | null;
     const subscriptionIds =
       Array.isArray(meta?.subscriptionIds) && meta.subscriptionIds.length > 0
-        ? meta.subscriptionIds.filter((id): id is string => typeof id === 'string')
+        ? meta.subscriptionIds.filter(
+            (id): id is string => typeof id === 'string',
+          )
         : typeof meta?.subscriptionId === 'string'
           ? [meta.subscriptionId]
           : [];
@@ -1281,26 +1614,45 @@ export class PaymentsService {
         : undefined;
 
     try {
-      await this.wallet.appendTransaction({
-        customerId: intent.customerId,
-        type: WalletTxnType.TOPUP,
-        amountCents: intent.amountCents,
-        reason: 'xendit_wallet_topup',
-        createdByType: 'system',
-        metadata: {
-          paymentIntentId: intent.id,
-          referenceId: intent.referenceId,
-          xenditPaymentRequestId: intent.xenditPaymentRequestId,
-          xenditPaymentId: paymentId,
-        },
-      });
-
-      await this.prisma.paymentIntent.update({
-        where: { id: intent.id },
-        data: {
-          status: 'SUCCEEDED',
-          metadata: _xenditData as object,
-        },
+      // The top-up, its bonus and the payment's status commit together. If any
+      // part fails nothing is credited and the payment goes back to PENDING, so
+      // a retry cannot credit the top-up twice or leave a bonus without it.
+      await this.prisma.$transaction(async (tx) => {
+        await this.wallet.appendTransactionWithin(tx, {
+          customerId: intent.customerId,
+          type: WalletTxnType.TOPUP,
+          amountCents: intent.amountCents,
+          reason: 'xendit_wallet_topup',
+          createdByType: 'system',
+          metadata: {
+            paymentIntentId: intent.id,
+            referenceId: intent.referenceId,
+            xenditPaymentRequestId: intent.xenditPaymentRequestId,
+            xenditPaymentId: paymentId,
+          },
+        });
+        // The bonus fixed when the payment started, not whatever the offer is now.
+        if (intent.bonusCents > 0) {
+          await this.wallet.appendTransactionWithin(tx, {
+            customerId: intent.customerId,
+            type: WalletTxnType.PROMOTIONAL_BONUS,
+            amountCents: intent.bonusCents,
+            reason: 'wallet_topup_bonus',
+            createdByType: 'system',
+            metadata: {
+              paymentIntentId: intent.id,
+              referenceId: intent.referenceId,
+              topUpCents: intent.amountCents,
+            },
+          });
+        }
+        await tx.paymentIntent.update({
+          where: { id: intent.id },
+          data: {
+            status: 'SUCCEEDED',
+            metadata: _xenditData as object,
+          },
+        });
       });
       // Fire-and-forget transactional receipt.
       void this.receiptEmail.sendWalletTopUpReceipt({
@@ -1324,7 +1676,7 @@ export class PaymentsService {
       : null;
     if (!first) return undefined;
     const v = String(first).toLowerCase();
-    if (v.includes('delivery')) return 'DELIVERY';
+    if (v.includes('delivery') || v.includes('shipping')) return 'DELIVERY';
     if (v.includes('pickup')) return 'PICKUP';
     if (v.includes('in store')) return 'IN_STORE';
     return undefined;
@@ -1364,7 +1716,9 @@ export class PaymentsService {
         message: 'This voucher has expired.',
       });
     }
-    const map = await loadDefinitionDiscountMap(this.prisma, [row.definition.id]);
+    const map = await loadDefinitionDiscountMap(this.prisma, [
+      row.definition.id,
+    ]);
     const meta = map.get(row.definition.id);
     if (meta?.minSpendSen != null && subtotalCents < meta.minSpendSen) {
       throw new BadRequestException({
@@ -1387,7 +1741,7 @@ export class PaymentsService {
     customerId: string,
     definitionId: string,
     subtotalCents: number,
-  ): Promise<{ discountCents: number; pointsCost: number }> {
+  ): Promise<{ discountCents: number; pointsCost: number; title: string }> {
     const def = await this.prisma.voucherDefinition.findFirst({
       where: { id: definitionId, ...memberRewardsCatalogWhere() },
       select: { id: true, title: true, pointsCost: true },
@@ -1430,7 +1784,7 @@ export class PaymentsService {
           'This reward has no discount value configured. Contact support if this looks wrong.',
       });
     }
-    return { discountCents, pointsCost };
+    return { discountCents, pointsCost, title: def.title };
   }
 
   /**
@@ -1444,7 +1798,7 @@ export class PaymentsService {
     customerId: string,
     rewardCatalogId: string,
     subtotalCents: number,
-  ): Promise<{ discountCents: number; pointsCost: number }> {
+  ): Promise<{ discountCents: number; pointsCost: number; title: string }> {
     const reward = await this.prisma.rewardCatalog.findFirst({
       where: {
         id: rewardCatalogId,
@@ -1500,7 +1854,7 @@ export class PaymentsService {
           'This reward has no discount value configured. Contact support if this looks wrong.',
       });
     }
-    return { discountCents, pointsCost };
+    return { discountCents, pointsCost, title: reward.name };
   }
 
   private async finalizeShopPromotions(input: {
@@ -1532,6 +1886,14 @@ export class PaymentsService {
       input.pointsCost != null &&
       input.pointsCost > 0
     ) {
+      // Points are normally taken when the order is created (`holdReward`).
+      // An order that was already waiting for payment before that change has
+      // not had them taken, so take them now.
+      const held = await this.prisma.customerOrder.findUnique({
+        where: { id: input.orderId },
+        select: { rewardPointsSpent: true },
+      });
+      if (held && held.rewardPointsSpent > 0) return;
       await this.loyalty.appendLedgerEntry({
         customerId: input.customerId,
         deltaPoints: -input.pointsCost,

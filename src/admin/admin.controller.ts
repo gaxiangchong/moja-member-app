@@ -5,8 +5,10 @@ import {
   DefaultValuePipe,
   Delete,
   Get,
+  HttpCode,
   Param,
   ParseIntPipe,
+  ParseUUIDPipe,
   Patch,
   Post,
   Put,
@@ -25,10 +27,14 @@ import { P } from '../admin-auth/permissions';
 import type { AdminAuthState } from '../admin-auth/types/admin-auth.types';
 import { ApprovalsService } from './approvals.service';
 import { AdminService } from './admin.service';
+import { CustomerPurchaseHistoryService } from './customer-purchase-history.service';
 import { AdminBackfillLoyaltyDto } from './dto/admin-backfill-loyalty.dto';
 import { AdminListAuditQueryDto } from './dto/admin-list-audit-query.dto';
 import { AdminListCustomersQueryDto } from './dto/admin-list-customers-query.dto';
-import { AdminListOrdersQueryDto } from './dto/admin-list-orders-query.dto';
+import {
+  AdminListOrdersQueryDto,
+  AdminOrdersSummaryQueryDto,
+} from './dto/admin-list-orders-query.dto';
 import { AdminLoyaltyAdjustmentDto } from './dto/admin-loyalty-adjustment.dto';
 import { AdminReverseLoyaltyEntryDto } from './dto/admin-reverse-loyalty-entry.dto';
 import { AdminUpdateCustomerDto } from './dto/admin-update-customer.dto';
@@ -40,6 +46,7 @@ import { CreateVoucherDefinitionDto } from './dto/create-voucher-definition.dto'
 import { CreateWalkInCustomerDto } from './dto/create-walk-in-customer.dto';
 import { GoodwillVoucherDto } from './dto/goodwill-voucher.dto';
 import { RedeemVoucherDto } from './dto/redeem-voucher.dto';
+import { UpdatePaymentsDemoModeDto } from './dto/update-payments-demo-mode.dto';
 import { RequestWalletReversalDto } from './dto/request-wallet-reversal.dto';
 import { RevokeCustomerVoucherDto } from './dto/revoke-customer-voucher.dto';
 import { UpdateVoucherDefinitionDto } from './dto/update-voucher-definition.dto';
@@ -57,7 +64,13 @@ import {
   PreviewShopCatalogSyncDto,
   SyncShopCatalogFromSitesDto,
 } from './dto/sync-shop-catalog-from-sites.dto';
+import {
+  PreviewShopCatalogSalesplaySyncDto,
+  SyncShopCatalogFromSalesplayDto,
+} from './dto/sync-shop-catalog-from-salesplay.dto';
+import { CheckSalesplayCodesDto } from './dto/check-salesplay-codes.dto';
 import { ShopCatalogService } from '../shop-catalog/shop-catalog.service';
+import type { SalesplaySyncOptions } from '../shop-catalog/salesplay-catalog-sync';
 import { HomeAdsService } from '../home-ads/home-ads.service';
 import { BentoMenuService } from '../bento/bento-menu.service';
 import {
@@ -78,11 +91,27 @@ import { UpdateBentoSettingsDto } from './dto/update-bento-settings.dto';
 import { CreateBentoDiscountVoucherDto } from './dto/create-bento-discount-voucher.dto';
 import { UpdateBentoDiscountVoucherDto } from './dto/update-bento-discount-voucher.dto';
 
+/** The sync switches, straight off the DTO — defaults live in the sync module. */
+function salesplaySyncOptions(
+  dto: SyncShopCatalogFromSalesplayDto,
+): SalesplaySyncOptions {
+  return {
+    categories: dto.categories,
+    updateCodes: dto.updateCodes,
+    updatePrices: dto.updatePrices,
+    createMissingProducts: dto.createMissingProducts,
+    createMissingVariants: dto.createMissingVariants,
+    missingAction: dto.missingAction,
+    assignments: dto.assignments,
+  };
+}
+
 @Controller('admin')
 @UseGuards(AdminAuthGuard, AdminPermissionsGuard)
 export class AdminController {
   constructor(
     private readonly admin: AdminService,
+    private readonly purchaseHistory: CustomerPurchaseHistoryService,
     private readonly approvals: ApprovalsService,
     private readonly shopCatalog: ShopCatalogService,
     private readonly homeAds: HomeAdsService,
@@ -97,6 +126,20 @@ export class AdminController {
   @RequirePermissions(P.CUSTOMER_READ)
   listCommerceOrders(@Query() query: AdminListOrdersQueryDto) {
     return this.admin.listCommerceOrders(query);
+  }
+
+  /** Totals strip and tab counts for the admin Orders screen. */
+  @Get('commerce/orders/summary')
+  @RequirePermissions(P.CUSTOMER_READ)
+  commerceOrdersSummary(@Query() query: AdminOrdersSummaryQueryDto) {
+    return this.admin.commerceOrdersSummary(query);
+  }
+
+  /** One order for the admin side panel. */
+  @Get('commerce/orders/:id')
+  @RequirePermissions(P.CUSTOMER_READ)
+  getCommerceOrder(@Param('id', ParseUUIDPipe) id: string) {
+    return this.admin.getCommerceOrder(id);
   }
 
   @Get('customers')
@@ -114,6 +157,23 @@ export class AdminController {
       type: 'text/csv; charset=utf-8',
       disposition: 'attachment; filename="customers.csv"',
     });
+  }
+
+  /** Active / lapsed / never-bought counts for the glance above the member list. */
+  @Get('customers/activity-summary')
+  @RequirePermissions(P.CUSTOMER_READ)
+  customerActivitySummary(
+    @Query('activeDays', new DefaultValuePipe(60), ParseIntPipe)
+    activeDays: number,
+  ) {
+    return this.admin.customerActivitySummary(activeDays);
+  }
+
+  /** Declared before `customers/:id` so the literal path wins over the param route. */
+  @Get('customers/ids')
+  @RequirePermissions(P.CUSTOMER_READ)
+  listCustomerIds(@Query() query: AdminListCustomersQueryDto) {
+    return this.admin.listCustomerIds(query);
   }
 
   // Declared before 'customers/:id' so the literal path wins over the param route.
@@ -135,6 +195,16 @@ export class AdminController {
     @Query('limit', new DefaultValuePipe(50), ParseIntPipe) limit: number,
   ) {
     return this.admin.listCustomerAuditLogs(id, limit);
+  }
+
+  /** In-store + online purchases with the points each earned, for checking points. */
+  @Get('customers/:id/purchase-history')
+  @RequirePermissions(P.CUSTOMER_READ, P.LOYALTY_READ)
+  customerPurchaseHistory(
+    @Param('id') id: string,
+    @Query('limit', new DefaultValuePipe(50), ParseIntPipe) limit: number,
+  ) {
+    return this.purchaseHistory.forCustomer(id, limit);
   }
 
   @Get('customers/:id/orders')
@@ -161,6 +231,17 @@ export class AdminController {
     @CurrentAdmin() auth: AdminAuthState,
   ) {
     return this.admin.setCustomerLoginPin(id, auth);
+  }
+
+  // Admin-assisted login: remove the member's PIN so they sign in with a
+  // WhatsApp code and choose a new one themselves.
+  @Delete('customers/:id/login-pin')
+  @RequirePermissions(P.CUSTOMER_WRITE_IDENTITY)
+  clearCustomerLoginPin(
+    @Param('id') id: string,
+    @CurrentAdmin() auth: AdminAuthState,
+  ) {
+    return this.admin.clearCustomerLoginPin(id, auth);
   }
 
   @Post('customers/:id/loyalty/adjustments')
@@ -342,11 +423,13 @@ export class AdminController {
     @Query('search') search?: string,
     @Query('reason') reason?: string,
     @Query('referenceType') referenceType?: string,
+    @Query('customerId') customerId?: string,
   ) {
     return this.admin.listLoyaltyLedger(limit, {
       search,
       reason,
       referenceType,
+      customerId,
     });
   }
 
@@ -481,6 +564,17 @@ export class AdminController {
     return this.shopCatalog.listKnownSalesplayCodes();
   }
 
+  /**
+   * Checks SalesPlay codes against the uploaded SalesPlay product list and
+   * till receipts, and flags a code already used by another product.
+   */
+  @Post('shop-catalog/salesplay-codes/check')
+  @HttpCode(200)
+  @RequirePermissions(P.VOUCHER_READ)
+  checkShopCatalogSalesplayCodes(@Body() dto: CheckSalesplayCodesDto) {
+    return this.shopCatalog.checkSalesplayCodes(dto.codes);
+  }
+
   @Post('shop-catalog/products')
   @RequirePermissions(P.VOUCHER_CREATE)
   createShopCatalogProduct(@Body() dto: CreateShopCatalogProductDto) {
@@ -538,7 +632,10 @@ export class AdminController {
 
   @Put('bento-menu')
   @RequirePermissions(P.VOUCHER_UPDATE)
-  updateBentoMenu(@Body() dto: UpdateBentoMenuDto, @Query('week') week?: string) {
+  updateBentoMenu(
+    @Body() dto: UpdateBentoMenuDto,
+    @Query('week') week?: string,
+  ) {
     const ctx = this.resolveBentoMenuWeek(week);
     if (!ctx) return this.bentoMenu.setConfig(dto);
     return { ...ctx, ...this.bentoMenu.setWeekConfig(ctx.weekStart, dto) };
@@ -623,6 +720,23 @@ export class AdminController {
     return this.reportingSettings.setSettings({
       salesStartDate: dto.salesStartDate ?? null,
     });
+  }
+
+  // --- Payments demo/test mode (System config) ---
+
+  @Get('payments/demo-mode')
+  @RequirePermissions(P.MASTER_MANAGE)
+  getPaymentsDemoMode() {
+    return this.admin.getPaymentsDemoMode();
+  }
+
+  @Put('payments/demo-mode')
+  @RequirePermissions(P.MASTER_MANAGE)
+  setPaymentsDemoMode(
+    @Body() dto: UpdatePaymentsDemoModeDto,
+    @CurrentAdmin() auth: AdminAuthState,
+  ) {
+    return this.admin.setPaymentsDemoMode(dto, auth);
   }
 
   @Get('bento-settings')
@@ -736,6 +850,45 @@ export class AdminController {
       createMissing: dto.createMissing,
       syncLayout: dto.syncLayout,
       writeSeedConfig: dto.writeSeedConfig,
+    });
+  }
+
+  // --- SalesPlay product-list CSV sync (POS is the master for codes/prices) ---
+
+  @Get('shop-catalog/salesplay-csv/info')
+  @RequirePermissions(P.VOUCHER_READ)
+  getSalesplayCsvInfo() {
+    return this.shopCatalog.getSalesplayCsvInfo();
+  }
+
+  /** Stores the Back Office "Product list" export so sync can be re-run without re-uploading. */
+  @Post('shop-catalog/salesplay-csv/file')
+  @RequirePermissions(P.VOUCHER_UPDATE)
+  @UseInterceptors(
+    FileInterceptor('file', { limits: { fileSize: 2 * 1024 * 1024 } }),
+  )
+  uploadSalesplayCsv(@UploadedFile() file: Express.Multer.File) {
+    if (!file?.buffer?.length) {
+      throw new BadRequestException('No file provided');
+    }
+    return this.shopCatalog.saveSalesplayCsv(file.buffer.toString('utf-8'));
+  }
+
+  @Post('shop-catalog/salesplay-csv/preview')
+  @RequirePermissions(P.VOUCHER_READ)
+  previewSalesplaySync(@Body() dto: PreviewShopCatalogSalesplaySyncDto) {
+    return this.shopCatalog.previewSalesplaySync({
+      csv: dto.csv,
+      options: salesplaySyncOptions(dto),
+    });
+  }
+
+  @Post('shop-catalog/salesplay-csv/apply')
+  @RequirePermissions(P.VOUCHER_UPDATE)
+  applySalesplaySync(@Body() dto: SyncShopCatalogFromSalesplayDto) {
+    return this.shopCatalog.applySalesplaySync({
+      csv: dto.csv,
+      options: salesplaySyncOptions(dto),
     });
   }
 

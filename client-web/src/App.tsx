@@ -16,6 +16,7 @@ import {
   fetchMe,
   fetchMeRewards,
   fetchMyLoyaltyHistory,
+  redeemRewardForCode,
   fetchPaymentIntentStatus,
   fetchPopularProducts,
   getToken,
@@ -33,14 +34,22 @@ import {
   type MemberProfile,
   type MemberRewardsPayload,
   type PopularProduct,
+  type RewardCodeResult,
 } from './api';
 import { OtpBoxes } from './components/OtpBoxes';
+import { copyText } from './lib/clipboard';
 import { OrdersTab } from './orders/OrdersTab';
+import { AddressBookCard } from './address/AddressBookCard';
+import { SavingsCard } from './account/SavingsCard';
+import { TopUpScreen, type TopUpResult } from './wallet/TopUpScreen';
+import { InstallBanner } from './components/InstallBanner';
 import {
   clearPendingPayment,
   readPendingPayment,
 } from './payments/pendingPayment';
 import {
+  POINT_TIER_EARN,
+  POINT_TIER_KEYS,
   POINT_TIER_LABELS,
   POINT_TIER_THRESHOLDS,
   pointsTierProgress,
@@ -52,8 +61,12 @@ const PENDING_REFERRAL_KEY = 'moja_pending_referral';
 const PENDING_CART_HANDOFF_KEY = 'moja_pending_cart_handoff';
 const PENDING_SHOP_SCREEN_KEY = 'moja_pending_shop_screen';
 
-type Step = 'phone' | 'pin' | 'email' | 'code' | 'setPin' | 'member';
+type Step = 'phone' | 'pin' | 'email' | 'code' | 'setPin';
 type OtpFlowPurpose = 'register' | 'recovery';
+// Why the sign-in overlay was opened — lets us route the user back to what
+// they were doing (e.g. resume checkout) once they finish, or just close it
+// if they were signing in proactively from the Account tab.
+type AuthIntent = 'manual' | 'checkout';
 type MemberTab = 'home' | 'perks' | 'shop' | 'orders' | 'account';
 type PerksSub = 'vouchers' | 'rewards';
 type VoucherTab = 'ACTIVE' | 'USED' | 'EXPIRED';
@@ -221,10 +234,12 @@ function AdCarousel({ slides }: { slides: HomeAdSlide[] }) {
       aria-label="Promotions"
       style={style}
     >
-      <div className="adCarouselInner">
-        <div className="adCarouselTitle">{current.title}</div>
-        {current.body ? <div className="adCarouselBody">{current.body}</div> : null}
-      </div>
+      {hasImage ? null : (
+        <div className="adCarouselInner">
+          <div className="adCarouselTitle">{current.title}</div>
+          {current.body ? <div className="adCarouselBody">{current.body}</div> : null}
+        </div>
+      )}
       {list.length > 1 ? (
         <>
           <button
@@ -265,6 +280,55 @@ function AdCarousel({ slides }: { slides: HomeAdSlide[] }) {
   );
 }
 
+// Shown in place of member-only content (Perks, Orders, Account, points
+// card) when browsing as a guest. Keeps the sign-in ask local to the section
+// the visitor actually tried to use, instead of a blocking full-app gate.
+function SignInPrompt({
+  title,
+  body,
+  onSignIn,
+}: {
+  title: string;
+  body: string;
+  onSignIn: () => void;
+}) {
+  return (
+    <Card className="signInPromptCard">
+      <h3 className="signInPromptTitle">{title}</h3>
+      <p className="caption" style={{ margin: '4px 0 14px' }}>
+        {body}
+      </p>
+      <button type="button" className="rowAction primary" onClick={onSignIn}>
+        Sign in
+      </button>
+    </Card>
+  );
+}
+
+// One of the Home tab's quick-action shortcuts (Shop/Rewards/Vouchers/Orders)
+// — big icon tap targets so browsing/navigating doesn't require the bottom
+// nav. `tone` alternates the icon's tint so the row has some visual rhythm.
+function QuickAction({
+  icon,
+  label,
+  tone,
+  onClick,
+}: {
+  icon: ReactNode;
+  label: string;
+  tone: 'a' | 'b';
+  onClick: () => void;
+}) {
+  return (
+    <button type="button" className="quickActionItem" onClick={onClick}>
+      <span className={`quickActionIcon quickActionIcon--${tone}`} aria-hidden>
+        {icon}
+      </span>
+      <span className="quickActionLabel">{label}</span>
+    </button>
+  );
+}
+
 function SectionHeader({
   title,
   actionLabel,
@@ -292,6 +356,9 @@ function SectionHeader({
 // customer can read without leaking internal codes.
 function humanizeLoyaltyReason(entry: LoyaltyHistoryEntry): string {
   const reason = String(entry.reason || '').toLowerCase();
+  const orderRef = entry.orderNumber != null ? ` · order #${entry.orderNumber}` : '';
+  if (reason.startsWith('refund_checkout_redeem_')) return `Reward points returned${orderRef}`;
+  if (reason.startsWith('checkout_redeem_')) return `Reward redeemed${orderRef}`;
   if (entry.referenceType === 'customer_order' && entry.orderNumber != null) {
     return `Shop order #${entry.orderNumber}`;
   }
@@ -456,18 +523,44 @@ function PointsHistoryCard({
   );
 }
 
+/** "RM 5.00 off" / "15% off" for a wallet voucher, or null when it carries no discount figure. */
+function voucherValueLabel(d: {
+  rebateValueSen?: number | null;
+  percentageOff?: number | null;
+  voucherType?: string | null;
+}): string | null {
+  // Only a cash or percentage discount has a value worth stating. A delivery
+  // discount, wallet credit or free item is left without one.
+  if (d.voucherType && d.voucherType !== 'PERCENTAGE' && d.voucherType !== 'FIXED_AMOUNT') return null;
+  if (d.percentageOff && d.percentageOff > 0) return `${d.percentageOff}% off`;
+  if (d.rebateValueSen && d.rebateValueSen > 0) return `RM ${(d.rebateValueSen / 100).toFixed(2)} off`;
+  return null;
+}
+
 function VoucherCard({
   title,
   conditions,
+  value,
+  minSpend,
+  code,
   expiry,
   status,
 }: {
   title: string;
   conditions: string;
+  /** What the voucher is worth, e.g. "RM 5.00 off" or "15% off". */
+  value: string | null;
+  /** e.g. "Min. spend RM 20.00" or "No minimum spend". */
+  minSpend: string;
+  /** The code to paste into the voucher box at checkout. */
+  code: string;
   expiry: string;
   status: string;
 }) {
-  const normalized = String(status || 'ACTIVE').toUpperCase();
+  const [copied, setCopied] = useState<'yes' | 'no' | null>(null);
+  // Wallet vouchers from voucher-definition rewards are ISSUED; same as ACTIVE here.
+  const rawStatus = String(status || 'ACTIVE').toUpperCase();
+  const normalized = rawStatus === 'ISSUED' ? 'ACTIVE' : rawStatus;
   let isExpiring = false;
   if (normalized === 'ACTIVE' && expiry !== '-') {
     const d = new Date(expiry);
@@ -484,11 +577,37 @@ function VoucherCard({
         <strong>{title}</strong>
         <span className={`statusBadge ${isExpiring ? 'warning' : ''}`}>{badgeLabel}</span>
       </div>
-      <p>{conditions}</p>
+      {value ? (
+        <p style={{ margin: '4px 0 0', fontSize: 20, fontWeight: 800, color: '#00348d' }}>{value}</p>
+      ) : null}
+      {minSpend ? <small style={{ display: 'block' }}>{minSpend}</small> : null}
+      {conditions ? <p>{conditions}</p> : null}
+      {code ? (
+        <p style={{ margin: '4px 0' }}>
+          Code: <strong style={{ letterSpacing: '0.04em', userSelect: 'all' }}>{code}</strong>
+        </p>
+      ) : null}
       <small>Expiry: {expiry}</small>
-      <button type="button" disabled={normalized !== 'ACTIVE'}>
-        Use Now
-      </button>
+      {normalized === 'ACTIVE' && code ? (
+        <>
+          <button
+            type="button"
+            onClick={() => {
+              void copyText(code).then((ok) => {
+                setCopied(ok ? 'yes' : 'no');
+                window.setTimeout(() => setCopied(null), 2500);
+              });
+            }}
+          >
+            {copied === 'yes' ? 'Copied ✓' : 'Copy code'}
+          </button>
+          <small style={{ display: 'block', marginTop: 6 }}>
+            {copied === 'no'
+              ? 'Could not copy automatically — press and hold the code above to copy it.'
+              : 'Paste it into the voucher box at checkout.'}
+          </small>
+        </>
+      ) : null}
     </article>
   );
 }
@@ -507,13 +626,22 @@ function RewardCard({
   title,
   code,
   points,
+  viaCode,
+  pointsBalance,
+  minSpendSen,
   onRedeem,
 }: {
   title: string;
   code: string;
   points: number;
+  /** Redeemed for a freshly generated code (so no fixed code is shown). */
+  viaCode: boolean;
+  pointsBalance: number;
+  /** This reward's own minimum spend (sen); null/undefined = none. */
+  minSpendSen?: number | null;
   onRedeem: () => void;
 }) {
+  const short = Math.max(0, points - pointsBalance);
   return (
     <article className="rewardCard rewardTicket">
       <div className="rewardTicketStub" aria-hidden="true">
@@ -522,13 +650,22 @@ function RewardCard({
       </div>
       <div className="rewardTicketBody">
         <h3 className="rewardTicketTitle">{title}</h3>
-        {code ? <span className="rewardCode">{code}</span> : null}
+        {!viaCode && code ? <span className="rewardCode">{code}</span> : null}
         <p className="rewardTerms">
-          <span className="rewardTermsLabel">Terms:</span> Min. spend{' '}
-          {formatRmCents(VOUCHER_MIN_SPEND_CENTS)} to use this voucher.
+          <span className="rewardTermsLabel">Terms:</span>{' '}
+          {viaCode
+            ? minSpendSen
+              ? `Min. spend ${formatRmCents(minSpendSen)} to use this voucher.`
+              : 'No minimum spend.'
+            : `Min. spend ${formatRmCents(VOUCHER_MIN_SPEND_CENTS)} to use this voucher.`}
         </p>
-        <button type="button" className="rewardRedeemBtn" onClick={onRedeem}>
-          Redeem voucher
+        <button
+          type="button"
+          className="rewardRedeemBtn"
+          onClick={onRedeem}
+          disabled={viaCode && short > 0}
+        >
+          {viaCode && short > 0 ? `Need ${short.toLocaleString()} more pts` : 'Redeem voucher'}
         </button>
       </div>
     </article>
@@ -548,6 +685,9 @@ function App() {
   const newPinRef = useRef(newPin);
   newPinRef.current = newPin;
   const [setPinPhase, setSetPinPhase] = useState<'first' | 'confirm'>('first');
+  // Sign-up opt-in for marketing emails; unticked unless the member ticks it.
+  const [signupMarketingOptIn, setSignupMarketingOptIn] = useState(false);
+  const [savingConsent, setSavingConsent] = useState(false);
   const [setupToken, setSetupToken] = useState('');
   const [otpFlowPurpose, setOtpFlowPurpose] = useState<OtpFlowPurpose>('register');
   const [otpExpiresAt, setOtpExpiresAt] = useState<string | null>(null);
@@ -556,6 +696,16 @@ function App() {
   const [error, setError] = useState<string | null>(null);
   const [hint, setHint] = useState<string | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
+  // Whether the sign-in overlay is showing. The app shell (Home/Shop/etc.)
+  // renders underneath it at all times — guests can browse and build a cart
+  // freely; this only opens when they ask to sign in, or when they try to
+  // check out while unauthenticated.
+  const [authOverlayOpen, setAuthOverlayOpen] = useState(false);
+  const authIntentRef = useRef<AuthIntent>('manual');
+  // Bumped after a checkout-triggered login succeeds so ShopFlow can move
+  // the guest straight into the checkout screen instead of leaving them on
+  // Cart after they just signed in to pay.
+  const [authResumeSignal, setAuthResumeSignal] = useState(0);
   const [profile, setProfile] = useState<MemberProfile | null>(null);
   const [rewardsData, setRewardsData] = useState<MemberRewardsPayload | null>(null);
   const [savingProfile, setSavingProfile] = useState(false);
@@ -573,8 +723,18 @@ function App() {
   const [adSlides, setAdSlides] = useState<HomeAdSlide[]>([]);
   const [popularItems, setPopularItems] = useState<PopularProduct[]>([]);
   const [paymentResult, setPaymentResult] = useState<PaymentResult | null>(null);
+  // The credit top-up screen. Non-null while it is open; `result` is set when the
+  // member returns from the payment page, so it opens on the outcome.
+  const [topUp, setTopUp] = useState<{ result: TopUpResult | null } | null>(null);
   const [shopInitialScreen, setShopInitialScreen] = useState<ShopScreen | null>(null);
+  const cartItemCount = useShopStore((st) => st.cart.reduce((n, l) => n + l.qty, 0));
   const [redeemCheckoutNoticeOpen, setRedeemCheckoutNoticeOpen] = useState(false);
+  // Redeeming a reward for a code: confirm → spend points → show the new code.
+  const [redeemTarget, setRedeemTarget] = useState<{ id: string; title: string; points: number } | null>(null);
+  const [redeemBusy, setRedeemBusy] = useState(false);
+  const [redeemError, setRedeemError] = useState<string | null>(null);
+  const [redeemedCode, setRedeemedCode] = useState<RewardCodeResult | null>(null);
+  const [codeCopied, setCodeCopied] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -607,8 +767,39 @@ function App() {
     setRewardsData(rewards);
     syncFormFromProfile(me);
     setSessionExpired(false);
-    setStep('member');
+    setAuthOverlayOpen(false);
+    if (authIntentRef.current === 'checkout') {
+      setAuthResumeSignal((n) => n + 1);
+    }
+    authIntentRef.current = 'manual';
   }, [syncFormFromProfile]);
+
+  // Opens the sign-in overlay on top of the (always-visible) app shell.
+  // `intent` records why, so we know whether to resume checkout afterwards.
+  const openAuthOverlay = useCallback((intent: AuthIntent = 'manual') => {
+    authIntentRef.current = intent;
+    setStep('phone');
+    setError(null);
+    setHint(intent === 'checkout' ? 'Sign in to complete your purchase.' : null);
+    setAuthOverlayOpen(true);
+  }, []);
+
+  // Dismisses the overlay and returns the guest to whatever they were doing
+  // — cart and browsing state are untouched since the shell never unmounts.
+  const closeAuthOverlay = useCallback(() => {
+    setAuthOverlayOpen(false);
+    setStep('phone');
+    setLoginPin('');
+    setCode('');
+    setEmail('');
+    setNewPin('');
+    setNewPinConfirm('');
+    setSetPinPhase('first');
+    setSetupToken('');
+    setError(null);
+    setHint(null);
+    authIntentRef.current = 'manual';
+  }, []);
 
   useEffect(() => {
     if (step !== 'code' || !otpExpiresAt) return;
@@ -645,8 +836,12 @@ function App() {
     const onSessionExpired = () => {
       clearToken();
       setProfile(null);
+      setRewardsData(null);
+      setAuthOverlayOpen(false);
       setStep('phone');
-      setTab('home');
+      // Drop back to guest browsing rather than kicking them out of the app —
+      // only leave member-only tabs, since those no longer have data to show.
+      setTab((t) => (t === 'perks' || t === 'orders' || t === 'account' ? 'home' : t));
       setSessionExpired(true);
     };
     window.addEventListener(SESSION_EXPIRED_EVENT, onSessionExpired);
@@ -664,11 +859,17 @@ function App() {
       }
       if (handoff) {
         setTab('shop');
-        setHint('Sign in to complete payment for your shop cart.');
       }
-      if (handoff || shopScreen) {
+      // PWA shortcut / deep link into the guest-accessible shop tab. Member-only
+      // tabs are handled after login (see the `profile` effect below).
+      const guestShopTab = !handoff && u.searchParams.get('tab') === 'shop';
+      if (guestShopTab) setTab('shop');
+      const pwaSource = u.searchParams.has('source');
+      if (handoff || shopScreen || guestShopTab || pwaSource) {
         u.searchParams.delete('cartHandoff');
         u.searchParams.delete('shopScreen');
+        if (guestShopTab) u.searchParams.delete('tab');
+        u.searchParams.delete('source');
         const qs = u.searchParams.toString();
         window.history.replaceState({}, '', `${u.pathname}${qs ? `?${qs}` : ''}`);
       }
@@ -678,7 +879,9 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (step !== 'member') return;
+    // Runs once on mount regardless of auth — cart-handoff consumption is a
+    // public endpoint, so guests can preview an imported cart immediately
+    // and only need to sign in once they actually reach checkout.
     const token = sessionStorage.getItem(PENDING_CART_HANDOFF_KEY);
     if (!token) return;
 
@@ -719,13 +922,14 @@ function App() {
           err instanceof Error ? err.message : 'Could not import shop cart',
         );
       });
-  }, [step]);
+  }, []);
 
   useEffect(() => {
-    if (step !== 'member') return;
+    if (!profile) return;
     try {
       const u = new URL(window.location.href);
       const shopPay = u.searchParams.get('shopPayment');
+      const walletTopUp = u.searchParams.get('walletTopup');
       const orderNumber = u.searchParams.get('orderNumber');
       const t = u.searchParams.get('tab');
       if (t === 'account' || t === 'home' || t === 'perks' || t === 'shop' || t === 'orders') {
@@ -739,7 +943,16 @@ function App() {
         clearPendingPayment();
         setPaymentResult({ status: 'failed' });
       }
-      if (shopPay || t || orderNumber) {
+      if (walletTopUp === 'failed') {
+        clearPendingPayment();
+        setTopUp({ result: { status: 'failed' } });
+      } else if (walletTopUp === 'success') {
+        // The amounts arrive from the payment-status check below, which keeps
+        // watching until the payment is confirmed; just make sure the balance is fresh.
+        void loadMemberData();
+      }
+      if (shopPay || walletTopUp || t || orderNumber) {
+        u.searchParams.delete('walletTopup');
         u.searchParams.delete('shopPayment');
         u.searchParams.delete('orderNumber');
         u.searchParams.delete('tab');
@@ -749,13 +962,13 @@ function App() {
     } catch {
       /* ignore */
     }
-  }, [step, loadMemberData]);
+  }, [profile, loadMemberData]);
 
   // Poll the server for a pending payment whenever the app is open and
   // visible. E-wallets like Touch 'n Go often don't redirect back to the
   // merchant in live mode, so we can't rely solely on the success URL.
   useEffect(() => {
-    if (step !== 'member') return;
+    if (!profile) return;
     if (!getToken()) return;
 
     let cancelled = false;
@@ -786,16 +999,30 @@ function App() {
         if (cancelled) return;
         if (res.status === 'SUCCEEDED') {
           clearPendingPayment();
-          const orderNumber =
-            res.orderNumber != null
-              ? String(res.orderNumber)
-              : pending.orderNumber;
-          setPaymentResult({ status: 'success', orderNumber });
+          if (pending.purpose === 'wallet_topup') {
+            setTopUp({
+              result: {
+                status: 'success',
+                amountCents: res.amountCents,
+                bonusCents: res.bonusCents,
+              },
+            });
+          } else {
+            const orderNumber =
+              res.orderNumber != null
+                ? String(res.orderNumber)
+                : pending.orderNumber;
+            setPaymentResult({ status: 'success', orderNumber });
+          }
           void loadMemberData();
           stop();
         } else if (res.status === 'FAILED') {
           clearPendingPayment();
-          setPaymentResult({ status: 'failed' });
+          if (pending.purpose === 'wallet_topup') {
+            setTopUp({ result: { status: 'failed' } });
+          } else {
+            setPaymentResult({ status: 'failed' });
+          }
           stop();
         }
       } catch {
@@ -828,7 +1055,7 @@ function App() {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('focus', onFocus);
     };
-  }, [step, loadMemberData]);
+  }, [profile, loadMemberData]);
 
   useEffect(() => {
     try {
@@ -1029,6 +1256,10 @@ function App() {
         setNewPinConfirm('');
         setSetupToken('');
         setSetPinPhase('first');
+        if (otpFlowPurpose === 'register' && signupMarketingOptIn) {
+          // The account works either way; the member can opt in later in Profile.
+          await updateMe({ marketingConsent: true }).catch(() => undefined);
+        }
         await loadMemberData();
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Could not save PIN');
@@ -1036,8 +1267,22 @@ function App() {
         setLoading(false);
       }
     },
-    [setupToken, loadMemberData],
+    [setupToken, loadMemberData, otpFlowPurpose, signupMarketingOptIn],
   );
+
+  const handleConsentToggle = async (next: boolean) => {
+    if (savingConsent) return;
+    setSavingConsent(true);
+    setProfileMsg(null);
+    try {
+      setProfile(await updateMe({ marketingConsent: next }));
+      setProfileMsg(next ? 'You will get offers and voucher news by email.' : 'Marketing emails turned off.');
+    } catch (err) {
+      setProfileMsg(err instanceof Error ? err.message : 'Could not update email preference');
+    } finally {
+      setSavingConsent(false);
+    }
+  };
 
   const handleProfileSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1154,19 +1399,26 @@ function App() {
 
   const referralCount = profile?.referralCount ?? 0;
 
+  const pointsBalance = rewardsData?.wallet.pointsBalance ?? 0;
+  // The tier is judged on everything the member has earned, not on what is left
+  // to spend — so redeeming points never moves them down a tier.
+  const lifetimePoints = Math.max(rewardsData?.wallet.lifetimePoints ?? 0, pointsBalance);
+  const tierProgress = useMemo(
+    () => pointsTierProgress(lifetimePoints),
+    [lifetimePoints],
+  );
+  const { pointsToNext, progressPct } = tierProgress;
+
   const normalizedTierKey = useMemo(() => {
+    if (rewardsData) return POINT_TIER_KEYS[tierProgress.activeTierIndex];
     const raw = (profile?.memberTier ?? 'silver').trim().toLowerCase();
     if (raw.includes('plat')) return 'platinum';
     if (raw.includes('gold')) return 'gold';
-    if (raw.includes('silver')) return 'silver';
     return 'silver';
-  }, [profile?.memberTier]);
+  }, [rewardsData, tierProgress.activeTierIndex, profile?.memberTier]);
 
-  const tierDisplayName = useMemo(() => {
-    if (normalizedTierKey === 'platinum') return 'Platinum';
-    if (normalizedTierKey === 'gold') return 'Gold';
-    return 'Silver';
-  }, [normalizedTierKey]);
+  const tierDisplayName =
+    POINT_TIER_LABELS[POINT_TIER_KEYS.indexOf(normalizedTierKey)];
 
   const memberSince = useMemo(() => {
     const raw = profile?.createdAt;
@@ -1176,12 +1428,31 @@ function App() {
     return d.toLocaleDateString(undefined, { month: 'short', year: 'numeric' });
   }, [profile?.createdAt]);
 
-  const pointsBalance = rewardsData?.wallet.pointsBalance ?? 0;
-  const tierProgress = useMemo(
-    () => pointsTierProgress(pointsBalance),
-    [pointsBalance],
-  );
-  const { pointsToNext, progressPct } = tierProgress;
+  const confirmRedeem = async () => {
+    if (!redeemTarget || redeemBusy) return;
+    setRedeemBusy(true);
+    setRedeemError(null);
+    try {
+      const result = await redeemRewardForCode(redeemTarget.id);
+      // Name it after the reward the member picked, not the voucher campaign behind it.
+      result.title = redeemTarget.title;
+      setRedeemTarget(null);
+      setCodeCopied(false);
+      setRedeemedCode(result);
+      // New balance, and the new voucher in the wallet.
+      await loadMemberData().catch(() => undefined);
+    } catch (err) {
+      setRedeemError(err instanceof Error ? err.message : 'Could not redeem this reward.');
+    } finally {
+      setRedeemBusy(false);
+    }
+  };
+
+  const copyRedeemedCode = async () => {
+    if (!redeemedCode) return;
+    // Falls back to the old copy method where the clipboard API is blocked.
+    setCodeCopied(await copyText(redeemedCode.code));
+  };
 
   const voucherItems = rewardsData?.vouchers ?? [];
   const visibleVouchers = voucherItems.filter((v) => {
@@ -1214,8 +1485,6 @@ function App() {
     [voucherItems],
   );
 
-  const featuredRewardsCount = normalizedRewards.length;
-
   useEffect(() => {
     let alive = true;
     // SalesPlay member IDs have no leading "+", so strip it from the phone number
@@ -1236,18 +1505,19 @@ function App() {
     };
   }, [profile?.phoneE164]);
 
-  const authMode =
-    step === 'phone' ||
-    step === 'pin' ||
-    step === 'email' ||
-    step === 'code' ||
-    step === 'setPin';
-
   return (
-    <div className={`app${authMode ? ' app--auth' : ''}`}>
-      {authMode && (
-        <main className="authMain">
+    <div className="app">
+      {authOverlayOpen && (
+        <main className="authMain" role="dialog" aria-modal="true" aria-label="Sign in">
           <div className="authGlass">
+            <button
+              type="button"
+              className="authOverlayClose"
+              aria-label="Close and continue browsing"
+              onClick={closeAuthOverlay}
+            >
+              ×
+            </button>
             <AuthBrand />
 
             {step === 'phone' && (
@@ -1532,6 +1802,17 @@ function App() {
                     ariaLabel="6-digit PIN"
                   />
                   {error && <p className="err authErr">{error}</p>}
+                  {otpFlowPurpose === 'register' ? (
+                    <label className="consentRow">
+                      <input
+                        type="checkbox"
+                        checked={signupMarketingOptIn}
+                        onChange={(e) => setSignupMarketingOptIn(e.target.checked)}
+                        disabled={loading}
+                      />
+                      <span>Email me offers and voucher news. You can turn this off anytime in Profile.</span>
+                    </label>
+                  ) : null}
                   <button
                     type="button"
                     className="authPrimary"
@@ -1571,175 +1852,280 @@ function App() {
         </main>
       )}
 
-      {step === 'member' && profile && (
-        <div className="pmShell">
-          <main className="pmContent">
+      <div className="pmShell">
+        <main className="pmContent">
             {tab === 'home' && (
               <>
                 <header className="pmTopBar">
-                  <h2>Hi {memberName}</h2>
-                  <button type="button" className="iconBtn" onClick={() => setMemberQrOpen(true)} aria-label="Show my member QR">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <rect x="3" y="3" width="7" height="7" rx="1" />
-                      <rect x="14" y="3" width="7" height="7" rx="1" />
-                      <rect x="3" y="14" width="7" height="7" rx="1" />
-                      <path d="M14 14h3v3" />
-                      <path d="M21 14v7h-7" />
-                      <path d="M18 18h.01" />
-                    </svg>
-                  </button>
-                  <button type="button" className="iconBtn" onClick={() => setShareOpen(true)} aria-label="Invite friends and earn an RM5 voucher">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <rect x="3" y="8" width="18" height="4" rx="1" />
-                      <path d="M12 8v13" />
-                      <path d="M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7" />
-                      <path d="M7.5 8a2.5 2.5 0 0 1 0-5C11 3 12 8 12 8" />
-                      <path d="M16.5 8a2.5 2.5 0 0 0 0-5C13 3 12 8 12 8" />
-                    </svg>
-                  </button>
+                  <h2>{profile ? `Hi ${memberName}` : 'Welcome to Moja'}</h2>
+                  {profile ? (
+                    <>
+                      <button type="button" className="iconBtn" onClick={() => setMemberQrOpen(true)} aria-label="Show my member QR">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <rect x="3" y="3" width="7" height="7" rx="1" />
+                          <rect x="14" y="3" width="7" height="7" rx="1" />
+                          <rect x="3" y="14" width="7" height="7" rx="1" />
+                          <path d="M14 14h3v3" />
+                          <path d="M21 14v7h-7" />
+                          <path d="M18 18h.01" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        className="iconBtn"
+                        style={{ position: 'relative' }}
+                        onClick={() => {
+                          setShopInitialScreen('cart');
+                          setTab('shop');
+                        }}
+                        aria-label={cartItemCount > 0 ? `Shopping cart, ${cartItemCount} item${cartItemCount === 1 ? '' : 's'}` : 'Shopping cart'}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
+                          <path d="M6 2h12l1.5 4H4.5z" />
+                          <path d="M4 6h16v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" />
+                          <path d="M9 11h6" />
+                        </svg>
+                        {cartItemCount > 0 ? (
+                          <span className="shopCartBadge">{cartItemCount > 99 ? '99+' : cartItemCount}</span>
+                        ) : null}
+                      </button>
+                    </>
+                  ) : (
+                    <button type="button" className="pmSignInPill" onClick={() => openAuthOverlay('manual')}>
+                      Sign in
+                    </button>
+                  )}
                 </header>
-                <Card className="pointsCard">
-                  <div className="pointsCardHead">
-                    <span className="pointsCardEyebrow">Available Points</span>
-                    <span className="pointsCardBadge" aria-hidden>
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <circle cx="12" cy="8" r="6" />
-                        <path d="M8 13l-2 8 6-3 6 3-2-8" />
-                      </svg>
-                      Member
-                    </span>
-                  </div>
-                  <h1 className="pointsCardValue">
-                    {pointsBalance.toLocaleString()}
-                    <span className="pointsCardUnit">pts</span>
-                  </h1>
-                  <div className="pointsCardProgress">
-                    <div className="pointsCardProgressTrack">
-                      <div
-                        className="pointsCardProgressFill"
-                        style={{ width: `${progressPct}%` }}
-                      />
-                    </div>
-                    <p className="pointsCardProgressHint">
-                      {pointsToNext > 0 && tierProgress.nextTierLabel
-                        ? `${pointsToNext.toLocaleString()} pts to ${tierProgress.nextTierLabel}`
-                        : 'Top tier reached'}
-                    </p>
-                  </div>
-                </Card>
 
-                <AdCarousel slides={adSlides} />
-
-                <div className="homeSummaryRow">
-                  {SHOW_VOUCHERS && (
+                {profile ? (
+                  <div className="homeSummaryRow homeStatRow">
                     <button
                       type="button"
                       className="pmCard homeSummaryCard"
-                      onClick={() => {
-                        setPerksSub('vouchers');
-                        setTab('perks');
-                      }}
-                      aria-label={`My Voucher, ${activeVouchersCount} active vouchers`}
+                      onClick={() => setMemberQrOpen(true)}
+                      aria-label={`${tierDisplayName} member, ${pointsBalance.toLocaleString()} points. Show my member QR`}
                     >
-                      <span className="homeSummaryIcon homeSummaryIcon--voucher" aria-hidden>
+                      <span className="homeSummaryIcon homeSummaryIcon--reward" aria-hidden>
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                          <rect x="3" y="7" width="18" height="13" rx="2" />
-                          <path d="M3 11h18" />
-                          <path d="M9 15l2 2 4-4" />
+                          <rect x="3" y="8" width="18" height="13" rx="1" />
+                          <path d="M12 8v13" />
+                          <path d="M3 12h18" />
+                          <path d="M7.5 8a2.5 2.5 0 0 1 0-5C10 3 12 8 12 8s2-5 4.5-5a2.5 2.5 0 0 1 0 5z" />
                         </svg>
                       </span>
                       <span className="homeSummaryText">
-                        <span className="homeSummaryLabel">My Voucher</span>
-                        <span className="homeSummaryValue">
-                          {activeVouchersCount} {activeVouchersCount === 1 ? 'Voucher' : 'Vouchers'}
-                        </span>
+                        <span className="homeSummaryLabel">Points</span>
+                        <span className="homeSummaryValue">{pointsBalance.toLocaleString()}</span>
                       </span>
                     </button>
-                  )}
+                    {SHOW_VOUCHERS && (
+                      <button
+                        type="button"
+                        className="pmCard homeSummaryCard"
+                        onClick={() => {
+                          setPerksSub('vouchers');
+                          setTab('perks');
+                        }}
+                        aria-label={`My vouchers, ${activeVouchersCount} active`}
+                      >
+                        <span className="homeSummaryIcon homeSummaryIcon--voucher" aria-hidden>
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                            <rect x="3" y="7" width="18" height="13" rx="2" />
+                            <path d="M3 11h18" />
+                            <path d="M9 15l2 2 4-4" />
+                          </svg>
+                        </span>
+                        <span className="homeSummaryText">
+                          <span className="homeSummaryLabel">Vouchers</span>
+                          <span className="homeSummaryValue">{activeVouchersCount}</span>
+                        </span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="pmCard homeSummaryCard"
+                      onClick={() => setShareOpen(true)}
+                      aria-label={`My referrals, ${referralCount} joined. Invite friends`}
+                    >
+                      <span className="homeSummaryIcon homeSummaryIcon--referral" aria-hidden>
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <circle cx="9" cy="8" r="3" />
+                          <path d="M3 20a6 6 0 0 1 12 0" />
+                          <path d="M16 11a3 3 0 1 0-1-5.8" />
+                          <path d="M21 20a6 6 0 0 0-5-5.9" />
+                        </svg>
+                      </span>
+                      <span className="homeSummaryText">
+                        <span className="homeSummaryLabel">Referrals</span>
+                        <span className="homeSummaryValue">{referralCount}</span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="pmCard homeSummaryCard"
+                      onClick={() => setTopUp({ result: null })}
+                      aria-label={`Credits ${walletCreditsLabel}. Top up`}
+                    >
+                      <span className="homeSummaryIcon homeSummaryIcon--credit" aria-hidden>
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <rect x="2" y="6" width="20" height="13" rx="2" />
+                          <path d="M2 10h20" />
+                          <path d="M6 15h4" />
+                        </svg>
+                      </span>
+                      <span className="homeSummaryText">
+                        <span className="homeSummaryLabel">Credits</span>
+                        <span className="homeSummaryValue">{walletCreditsLabel}</span>
+                      </span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="quickActionsRow">
+                    <QuickAction
+                      tone="a"
+                      label="Shop"
+                      onClick={() => setTab('shop')}
+                      icon={
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <path d="M6 2h12l1.5 4H4.5z" />
+                          <path d="M4 6h16v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" />
+                          <path d="M9 11h6" />
+                        </svg>
+                      }
+                    />
+                    <QuickAction
+                      tone="b"
+                      label="Rewards"
+                      onClick={() => {
+                        setPerksSub('rewards');
+                        setTab('perks');
+                      }}
+                      icon={
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <rect x="3" y="8" width="18" height="13" rx="1" />
+                          <path d="M12 8v13" />
+                          <path d="M3 12h18" />
+                          <path d="M7.5 8a2.5 2.5 0 0 1 0-5C10 3 12 8 12 8s2-5 4.5-5a2.5 2.5 0 0 1 0 5z" />
+                        </svg>
+                      }
+                    />
+                    {SHOW_VOUCHERS && (
+                      <QuickAction
+                        tone="a"
+                        label="Vouchers"
+                        onClick={() => {
+                          setPerksSub('vouchers');
+                          setTab('perks');
+                        }}
+                        icon={
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                            <rect x="3" y="7" width="18" height="13" rx="2" />
+                            <path d="M3 11h18" />
+                            <path d="M9 15l2 2 4-4" />
+                          </svg>
+                        }
+                      />
+                    )}
+                    <QuickAction
+                      tone="b"
+                      label="Orders"
+                      onClick={() => setTab('orders')}
+                      icon={
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" />
+                          <rect x="9" y="3" width="6" height="4" rx="1" />
+                          <path d="M9 12h6M9 16h6" />
+                        </svg>
+                      }
+                    />
+                  </div>
+                )}
 
+                <AdCarousel slides={adSlides} />
+
+                {!profile && (
                   <button
                     type="button"
-                    className="pmCard homeSummaryCard"
-                    onClick={() => {
-                      setPerksSub('rewards');
-                      setTab('perks');
-                    }}
-                    aria-label={`Rewards catalog, ${featuredRewardsCount} available`}
+                    className="homeMembershipBanner"
+                    onClick={() => openAuthOverlay('manual')}
                   >
-                    <span className="homeSummaryIcon homeSummaryIcon--reward" aria-hidden>
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                        <rect x="3" y="8" width="18" height="13" rx="1" />
-                        <path d="M12 8v13" />
-                        <path d="M3 12h18" />
-                        <path d="M7.5 8a2.5 2.5 0 0 1 0-5C10 3 12 8 12 8s2-5 4.5-5a2.5 2.5 0 0 1 0 5z" />
-                      </svg>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                      <circle cx="12" cy="8" r="6" />
+                      <path d="M8 13l-2 8 6-3 6 3-2-8" />
+                    </svg>
+                    <span className="homeMembershipBannerText">
+                      Sign in to start earning points on every order
                     </span>
-                    <span className="homeSummaryText">
-                      <span className="homeSummaryLabel">Rewards</span>
-                      <span className="homeSummaryValue">
-                        {featuredRewardsCount > 0
-                          ? `${featuredRewardsCount} ${featuredRewardsCount === 1 ? 'Reward' : 'Rewards'}`
-                          : 'Browse'}
-                      </span>
-                    </span>
+                    <span className="homeMembershipBannerLink">Join free →</span>
                   </button>
-                </div>
+                )}
+
+                <InstallBanner />
 
                 {popularItems.length > 0 && (
-                  <section className="popularSection">
+                  <section>
                     <div className="popularHeader">
-                      <h3>Popular items</h3>
+                      <h3>Popular this week</h3>
                       <button
                         type="button"
                         className="popularMore"
                         onClick={() => setTab('shop')}
                       >
-                        Shop now
+                        See all
                       </button>
                     </div>
-                    <ul className="popularList">
+                    <div className="popularGrid">
                       {popularItems.map((item) => {
                         const img = item.imageUrl || '';
                         const price = Number.isFinite(item.basePriceCents)
                           ? `RM ${(item.basePriceCents / 100).toFixed(2)}`
                           : '';
                         return (
-                          <li key={item.id} className="popularItem">
-                            <button
-                              type="button"
-                              className="popularCard"
-                              onClick={() => setTab('shop')}
-                            >
-                              <span
-                                className="popularThumb"
-                                style={
-                                  img
-                                    ? {
-                                        backgroundImage: `url(${img})`,
-                                        backgroundPosition: `${item.imageOffsetX ?? 50}% ${item.imageOffsetY ?? 50}%`,
-                                      }
-                                    : undefined
-                                }
-                                aria-hidden
-                              />
-                              <span className="popularMeta">
-                                <span className="popularName">{item.name}</span>
-                                {item.shortDescription ? (
-                                  <span className="popularDesc">{item.shortDescription}</span>
-                                ) : null}
-                                {price ? <span className="popularPrice">{price}</span> : null}
-                              </span>
-                            </button>
-                          </li>
+                          <button
+                            key={item.id}
+                            type="button"
+                            className="popularGridCard"
+                            onClick={() => setTab('shop')}
+                          >
+                            <span
+                              className="popularGridImage"
+                              style={
+                                img
+                                  ? {
+                                      backgroundImage: `url(${img})`,
+                                      backgroundPosition: `${item.imageOffsetX ?? 50}% ${item.imageOffsetY ?? 50}%`,
+                                    }
+                                  : undefined
+                              }
+                              aria-hidden
+                            />
+                            <span className="popularGridBody">
+                              <span className="popularGridName">{item.name}</span>
+                              {price ? <span className="popularGridPrice">{price}</span> : null}
+                            </span>
+                          </button>
                         );
                       })}
-                    </ul>
+                    </div>
                   </section>
                 )}
               </>
             )}
 
-            {tab === 'perks' && (
+            {tab === 'perks' && !profile && (
+              <>
+                <header className="pmTopBar">
+                  <h2>Rewards</h2>
+                </header>
+                <SignInPrompt
+                  title="Sign in to see your vouchers & rewards"
+                  body="Members earn points on every order and unlock exclusive vouchers."
+                  onSignIn={() => openAuthOverlay('manual')}
+                />
+              </>
+            )}
+
+            {tab === 'perks' && profile && (
               <>
                 <header className="pmTopBar">
                   <h2>Rewards</h2>
@@ -1758,14 +2144,14 @@ function App() {
                       className={perksSub === 'rewards' ? 'chip active' : 'chip'}
                       onClick={() => setPerksSub('rewards')}
                     >
-                      Rewards
+                      Redeem
                     </button>
                   </div>
                 )}
                 {SHOW_VOUCHERS && perksSub === 'vouchers' ? (
                   <>
                     <p className="caption" style={{ margin: '6px 0 0' }}>
-                      Your <strong>issued</strong> vouchers (added to your wallet). They are not the same as the points catalog under Rewards.
+                      Your <strong>issued</strong> vouchers (added to your wallet). They are not the same as the points catalog under Redeem.
                     </p>
                     <div className="tabsRow" style={{ marginTop: 8 }}>
                       {(['ACTIVE', 'USED', 'EXPIRED'] as VoucherTab[]).map((vt) => (
@@ -1784,7 +2170,17 @@ function App() {
                         <VoucherCard
                           key={v.id}
                           title={v.definition.title}
-                          conditions={v.definition.description || v.definition.code}
+                          conditions={v.definition.description || ''}
+                          value={voucherValueLabel(v.definition)}
+                          minSpend={
+                            v.definition.minSpendSen
+                              ? `Min. spend ${formatRmCents(v.definition.minSpendSen)}`
+                              : // "No minimum" only reads right next to a stated value.
+                                voucherValueLabel(v.definition)
+                                ? 'No minimum spend'
+                                : ''
+                          }
+                          code={v.definition.code}
                           expiry={v.expiresAt ? v.expiresAt.slice(0, 10) : '-'}
                           status={v.status}
                         />
@@ -1828,7 +2224,17 @@ function App() {
                           title={r.title}
                           code={r.code}
                           points={r.pointsCost ?? 0}
-                          onRedeem={() => setRedeemCheckoutNoticeOpen(true)}
+                          viaCode={r.redeemVia === 'code'}
+                          pointsBalance={pointsBalance}
+                          minSpendSen={r.minSpendSen}
+                          onRedeem={() => {
+                            if (r.redeemVia === 'code') {
+                              setRedeemError(null);
+                              setRedeemTarget({ id: r.id, title: r.title, points: r.pointsCost ?? 0 });
+                            } else {
+                              setRedeemCheckoutNoticeOpen(true);
+                            }
+                          }}
                         />
                       ))}
                       {!filteredRewards.length && (
@@ -1848,14 +2254,65 @@ function App() {
                 memberRewards={rewardsData}
                 initialScreen={shopInitialScreen}
                 onInitialScreenApplied={() => setShopInitialScreen(null)}
+                isAuthenticated={Boolean(profile)}
+                onRequireAuth={() => openAuthOverlay('checkout')}
+                authResumeSignal={authResumeSignal}
+                creditsBalanceCents={profile?.storedWallet?.currentWalletBalance ?? 0}
+                memberName={profile?.displayName}
+                memberPhone={profile?.phoneE164}
+                onCreditsChanged={() => void loadMemberData().catch(() => undefined)}
               />
             )}
 
-            {tab === 'orders' && (
-              <OrdersTab active={tab === 'orders'} onGoToShop={() => setTab('shop')} />
+            {tab === 'orders' && !profile && (
+              <>
+                <header className="pmTopBar">
+                  <h2>Orders</h2>
+                </header>
+                <SignInPrompt
+                  title="Sign in to view your orders"
+                  body="Your order history and pickup codes appear here once you're signed in."
+                  onSignIn={() => openAuthOverlay('manual')}
+                />
+              </>
             )}
 
-            {tab === 'account' && (
+            {tab === 'orders' && profile && (
+              <OrdersTab
+                active={tab === 'orders'}
+                onGoToShop={() => setTab('shop')}
+                onCreditsChanged={() => void loadMemberData().catch(() => undefined)}
+              />
+            )}
+
+            {tab === 'account' && !profile && (
+              <>
+                <header className="pmTopBar">
+                  <h2>Account</h2>
+                </header>
+                <Card className="accountGuestCard">
+                  <h3 className="signInPromptTitle">You're browsing as a guest</h3>
+                  <p className="caption" style={{ margin: '4px 0 14px' }}>
+                    Sign in to save your cart across visits, earn points, collect vouchers, and track your orders.
+                  </p>
+                  <ul className="accountGuestBenefits">
+                    <li>Earn points on every purchase</li>
+                    <li>
+                      Reach Gold at {POINT_TIER_THRESHOLDS[1].toLocaleString()} pts for{' '}
+                      {POINT_TIER_EARN[1]} points, and Platinum at{' '}
+                      {POINT_TIER_THRESHOLDS[2].toLocaleString()} pts for {POINT_TIER_EARN[2]}
+                    </li>
+                    <li>Get member-only vouchers &amp; rewards</li>
+                    <li>Track your order history</li>
+                  </ul>
+                  <button type="button" className="rowAction primary" onClick={() => openAuthOverlay('manual')}>
+                    Sign in / Create account
+                  </button>
+                </Card>
+              </>
+            )}
+
+            {tab === 'account' && profile && (
               <>
                 <header className="pmTopBar">
                   <h2>Account</h2>
@@ -1882,28 +2339,47 @@ function App() {
                     <span className="accountPointsValue">
                       {pointsBalance.toLocaleString()}
                     </span>
-                    <span className="accountPointsUnit">pts</span>
+                    <span className="accountPointsUnit">
+                      pts balance
+                      <span className="accountPointsEarned">
+                        ({lifetimePoints.toLocaleString()} earned in total)
+                      </span>
+                    </span>
                   </div>
-                  <div className="progressWrap">
+                  <div
+                    className="progressWrap"
+                    role="progressbar"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={Math.round(progressPct)}
+                    aria-label={
+                      tierProgress.nextTierLabel
+                        ? `Progress from ${tierDisplayName} to ${tierProgress.nextTierLabel}`
+                        : `${tierDisplayName} — top tier`
+                    }
+                  >
                     <div
                       className="progressBar"
                       style={{ width: `${progressPct}%` }}
                     />
                   </div>
+                  {/* One tier at a time: the bar is the journey from this tier to the next,
+                      so it starts again at Gold and again at Platinum. */}
                   <div className="tierTrack" aria-hidden>
-                    {POINT_TIER_THRESHOLDS.map((threshold, i) => (
-                      <span
-                        key={threshold}
-                        className={`tierTrackStop${tierProgress.activeTierIndex === i ? ' active' : ''}`}
-                      >
-                        {POINT_TIER_LABELS[i]} · {threshold.toLocaleString()}
-                      </span>
-                    ))}
+                    <span className="tierTrackStop active">
+                      {POINT_TIER_LABELS[tierProgress.activeTierIndex]}
+                    </span>
+                    <span className="tierTrackStop">
+                      {tierProgress.nextTierLabel
+                        ? `${tierProgress.nextTierLabel} · ${POINT_TIER_THRESHOLDS[tierProgress.activeTierIndex + 1].toLocaleString()}`
+                        : 'Top tier'}
+                    </span>
                   </div>
                   <p className="accountTierHint">
+                    Note: {tierProgress.earnLabel}
                     {pointsToNext > 0 && tierProgress.nextTierLabel
-                      ? `${pointsToNext.toLocaleString()} pts to ${tierProgress.nextTierLabel}`
-                      : 'You have reached the top tier'}
+                      ? ` · ${pointsToNext.toLocaleString()} more points to reach ${tierProgress.nextTierLabel}`
+                      : ' · Top tier'}
                   </p>
                 </Card>
 
@@ -1958,8 +2434,8 @@ function App() {
                   <button
                     type="button"
                     className="pmCard homeSummaryCard"
-                    onClick={() => setTab('home')}
-                    aria-label={`Credits ${walletCreditsLabel}`}
+                    onClick={() => setTopUp({ result: null })}
+                    aria-label={`Credits ${walletCreditsLabel}. Top up`}
                   >
                     <span className="homeSummaryIcon homeSummaryIcon--credit" aria-hidden>
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -1995,7 +2471,11 @@ function App() {
                   </button>
                 </div>
 
+                <SavingsCard active={tab === 'account'} />
+
                 <PointsHistoryCard active={tab === 'account'} />
+
+                <AddressBookCard memberName={profile.displayName} memberPhone={profile.phoneE164} />
 
                 <Card>
                   <SectionHeader
@@ -2064,6 +2544,18 @@ function App() {
                         <span className="profileInfoLabel">Birthday</span>
                         <span className="profileInfoValue">{birthdayDisplay || '—'}</span>
                       </div>
+                      <label className="consentRow">
+                        <input
+                          type="checkbox"
+                          checked={profile.marketingConsent === true}
+                          onChange={(e) => void handleConsentToggle(e.target.checked)}
+                          disabled={savingConsent || (!profile.email?.trim() && profile.marketingConsent !== true)}
+                        />
+                        <span>
+                          Email me offers and voucher news
+                          {!profile.email?.trim() ? <small>Add your email above to turn this on.</small> : null}
+                        </span>
+                      </label>
                       {profileMsg ? <p className="hint">{profileMsg}</p> : null}
                     </div>
                   )}
@@ -2301,6 +2793,85 @@ function App() {
             </div>
           )}
 
+          {redeemTarget && (
+            <div className="shareOverlay" role="dialog" aria-modal="true" aria-labelledby="redeemConfirmTitle">
+              <div className="shareSheet">
+                <h3 id="redeemConfirmTitle" className="shareSheetTitle">Redeem {redeemTarget.title}?</h3>
+                <p className="caption">
+                  This uses <strong>{redeemTarget.points.toLocaleString()} points</strong> (you have{' '}
+                  {pointsBalance.toLocaleString()}). You&apos;ll get a one-time redemption code to paste into the
+                  voucher box at checkout.
+                </p>
+                {redeemError ? <p className="err">{redeemError}</p> : null}
+                <div className="shareActions">
+                  <button type="button" onClick={() => void confirmRedeem()} disabled={redeemBusy}>
+                    {redeemBusy ? 'Redeeming…' : `Redeem for ${redeemTarget.points.toLocaleString()} pts`}
+                  </button>
+                  <button type="button" className="ghost" onClick={() => setRedeemTarget(null)} disabled={redeemBusy}>
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {redeemedCode && (
+            <div className="shareOverlay" role="dialog" aria-modal="true" aria-labelledby="redeemedCodeTitle">
+              <div className="shareSheet">
+                <h3 id="redeemedCodeTitle" className="shareSheetTitle">
+                  {redeemedCode.repeat ? 'Your redemption code' : 'Redeemed!'}
+                </h3>
+                <p className="caption" style={{ marginTop: 0 }}>
+                  {redeemedCode.title}
+                  {redeemedCode.repeat
+                    ? ' — you already redeemed this a moment ago, so no more points were used.'
+                    : ` — ${redeemedCode.pointsSpent.toLocaleString()} points used, ${redeemedCode.pointsBalance.toLocaleString()} left.`}
+                </p>
+                <div
+                  style={{
+                    margin: '10px 0',
+                    padding: '14px 12px',
+                    border: '1px dashed #94a3b8',
+                    borderRadius: 12,
+                    background: '#f8fafc',
+                    textAlign: 'center',
+                    fontSize: 24,
+                    fontWeight: 800,
+                    letterSpacing: '0.08em',
+                    userSelect: 'all',
+                  }}
+                  aria-label={`Redemption code ${redeemedCode.code}`}
+                >
+                  {redeemedCode.code}
+                </div>
+                <p className="caption">
+                  Copy this code and paste it into the voucher box at checkout. One use only
+                  {redeemedCode.expiresAt ? ` · valid until ${redeemedCode.expiresAt.slice(0, 10)}` : ''}. It&apos;s
+                  also saved under Rewards → Vouchers.
+                </p>
+                <div className="shareActions">
+                  <button type="button" onClick={() => void copyRedeemedCode()}>
+                    {codeCopied ? 'Copied ✓' : 'Copy code'}
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost"
+                    onClick={() => {
+                      setRedeemedCode(null);
+                      setTab('shop');
+                      setShopInitialScreen('browse');
+                    }}
+                  >
+                    Go to Shop
+                  </button>
+                  <button type="button" className="ghost" onClick={() => setRedeemedCode(null)}>
+                    Done
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {redeemCheckoutNoticeOpen && (
             <div className="shareOverlay" role="dialog" aria-modal="true" aria-labelledby="redeemCheckoutTitle">
               <div className="shareSheet">
@@ -2331,7 +2902,18 @@ function App() {
             </div>
           )}
 
-          {memberQrOpen && (
+          {topUp && profile && (
+            <TopUpScreen
+              // Re-mount when the outcome arrives so the screen opens on it.
+              key={topUp.result ? topUp.result.status : 'pick'}
+              balanceCents={profile.storedWallet?.currentWalletBalance ?? 0}
+              result={topUp.result}
+              onClose={() => setTopUp(null)}
+              onToppedUp={() => void loadMemberData()}
+            />
+          )}
+
+          {memberQrOpen && profile && (
             <div
               className="memberQrOverlay"
               role="dialog"
@@ -2369,7 +2951,7 @@ function App() {
             </div>
           )}
 
-          {shareOpen && (
+          {shareOpen && profile && (
             <div className="shareOverlay" role="dialog" aria-modal="true">
               <div className="shareSheet">
                 <SectionHeader title="Invite Friends" />
@@ -2416,7 +2998,6 @@ function App() {
             </div>
           )}
         </div>
-      )}
     </div>
   );
 }

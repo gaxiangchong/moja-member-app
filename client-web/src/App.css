@@ -2,29 +2,34 @@
   min-height: 100vh;
   max-width: 100%;
   overflow-x: clip;
+  /* Same soft blue/gold glow the premium cards use (pointsCard, guestHero),
+     so the page background reads as one theme instead of a separate warm
+     tint behind cool-toned cards. */
   background:
-    radial-gradient(circle at 15% -10%, rgba(205, 164, 126, 0.18), transparent 40%),
-    radial-gradient(circle at 85% -20%, rgba(107, 73, 49, 0.14), transparent 42%),
+    radial-gradient(circle at 15% -10%, rgba(77, 141, 255, 0.1), transparent 42%),
+    radial-gradient(circle at 88% 4%, rgba(245, 210, 138, 0.12), transparent 40%),
     #f4f8ff;
   color: #2b2b2b;
   font-family: Inter, 'Segoe UI', Arial, sans-serif;
 }
 
-/* Login / PIN / OTP: full-bleed hero + glass panel (place image at public/images/login-hero-bg.png) */
-.app--auth {
-  background: #f2efe8;
-}
-
+/* Login / PIN / OTP: dismissible overlay (full-bleed hero + glass panel) that
+   sits on top of the app shell, which now stays mounted underneath at all
+   times — guests can browse/shop without it, and closing it (or completing
+   sign-in) just reveals the shell again. Place image at
+   public/images/login-hero-bg.png */
 .authMain {
-  position: relative;
+  position: fixed;
+  inset: 0;
   isolation: isolate;
+  z-index: 60;
   min-height: 100vh;
   min-height: 100dvh;
   display: grid;
   place-items: center;
   padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
     max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
-  overflow: hidden;
+  overflow-y: auto;
 }
 
 .authMain::before {
@@ -70,6 +75,25 @@
   display: flex;
   flex-direction: column;
   gap: 18px;
+}
+
+/* Lets a guest dismiss the sign-in overlay and keep browsing/shopping. */
+.authOverlayClose {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  z-index: 2;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  background: rgba(255, 255, 255, 0.75);
+  color: #2b2b2b;
+  font-size: 20px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
 }
 
 /* --- Brand lockup ------------------------------------------------------ */
@@ -475,6 +499,33 @@
   color: #002a70;
 }
 
+/* Marketing-email opt-in: sign-up (PIN step) and Profile. */
+.consentRow {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 12px 0 4px;
+  font-size: 0.86rem;
+  line-height: 1.45;
+  color: #334155;
+  text-align: left;
+  cursor: pointer;
+}
+
+.consentRow input {
+  width: 18px;
+  height: 18px;
+  margin: 1px 0 0;
+  flex-shrink: 0;
+  accent-color: #00348d;
+}
+
+.consentRow small {
+  display: block;
+  color: #64748b;
+  font-size: 0.78rem;
+}
+
 /* --- OTP meta row (timer + resend) ------------------------------------ */
 .authOtpMeta {
   display: flex;
@@ -631,109 +682,131 @@
   overflow-wrap: break-word;
 }
 
-/* --- Points / membership card (light) --------------------------------- */
-
-.pointsCard {
-  position: relative;
-  padding: 18px 20px 20px;
-  background:
-    radial-gradient(circle at 92% -20%, rgba(245, 210, 138, 0.18), transparent 55%),
-    radial-gradient(circle at -10% 120%, rgba(77, 141, 255, 0.12), transparent 60%),
-    #ffffff;
-  color: #1a1a1a;
-  border: 1px solid #e6eefb;
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.85),
-    0 14px 28px -18px rgba(0, 52, 141, 0.22),
-    0 4px 10px -8px rgba(0, 0, 0, 0.06);
-  overflow: hidden;
-  isolation: isolate;
-}
-
-.pointsCardHead {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.pointsCardEyebrow {
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.16em;
-  text-transform: uppercase;
-  color: #6b7a90;
-}
-
-.pointsCardBadge {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 11px;
+/* Compact "Sign in" affordance shown in tab headers while browsing as a
+   guest. Deliberately quiet (outline, not filled) so it doesn't compete with
+   the bold guestHero CTA below it — one clear primary action per screen. */
+.pmSignInPill {
+  flex-shrink: 0;
+  padding: 8px 15px;
   border-radius: 999px;
-  background: linear-gradient(135deg, #0a49a8 0%, #00348d 100%);
-  border: 1px solid rgba(0, 30, 77, 0.35);
-  color: #f5d28a;
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.18),
-    0 4px 10px -6px rgba(0, 30, 77, 0.45);
-}
-
-.pointsCardBadge svg {
-  width: 12px;
-  height: 12px;
-}
-
-.pointsCardValue {
-  margin: 10px 0 16px;
-  font-size: clamp(34px, 12vw, 46px);
-  font-weight: 700;
-  line-height: 1;
-  letter-spacing: -0.025em;
+  background: #fff;
   color: #00348d;
+  border: 1px solid #cfe0ff;
+  font-weight: 600;
+  font-size: 13px;
+}
+
+/* --- Home tab: quick actions, membership banner ------------------------ */
+
+.quickActionsRow {
   display: flex;
-  align-items: baseline;
-  gap: 10px;
-  overflow-wrap: break-word;
+  justify-content: space-between;
+  gap: 6px;
 }
 
-.pointsCardUnit {
-  font-size: 0.42em;
-  font-weight: 500;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: #6b7a90;
-}
-
-.pointsCardProgress {
+.quickActionItem {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  color: inherit;
+  border: none;
+  border-radius: 0;
+  padding: 0;
+  font-weight: 400;
 }
 
-.pointsCardProgressTrack {
-  width: 100%;
-  height: 6px;
-  border-radius: 999px;
-  background: #e6eefb;
-  overflow: hidden;
+.quickActionIcon {
+  width: 54px;
+  height: 54px;
+  border-radius: 17px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #00348d;
 }
 
-.pointsCardProgressFill {
-  height: 100%;
-  background: linear-gradient(90deg, #4d8dff, #00348d);
-  transition: width 0.35s ease;
+.quickActionIcon svg {
+  width: 23px;
+  height: 23px;
 }
 
-.pointsCardProgressHint {
+.quickActionIcon--a {
+  background: rgba(0, 52, 141, 0.07);
+}
+
+.quickActionIcon--b {
+  background: rgba(245, 210, 138, 0.4);
+}
+
+.quickActionLabel {
+  font-size: 12px;
+  font-weight: 600;
+  color: #1a1a1a;
+}
+
+/* Low-profile sign-up strip — replaces a full promo card since points/reward
+   detail already lives on the Account tab; present, not dominant. */
+.homeMembershipBanner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: rgba(0, 52, 141, 0.05);
+  border: 1px solid rgba(0, 52, 141, 0.14);
+  border-radius: 14px;
+  padding: 12px 14px;
+  color: #00348d;
+  text-align: left;
+}
+
+.homeMembershipBanner svg {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+
+.homeMembershipBannerText {
+  flex: 1;
+  font-size: 13px;
+  font-weight: 400;
+  color: #1a1a1a;
+  line-height: 1.3;
+}
+
+.homeMembershipBannerLink {
+  font-size: 13px;
+  font-weight: 700;
+  color: #00348d;
+  white-space: nowrap;
+}
+
+/* Member-only-content placeholder (Perks/Orders, guest Home points card). */
+.signInPromptCard {
+  text-align: center;
+  padding: 22px 16px;
+}
+
+.signInPromptTitle {
   margin: 0;
-  font-size: 12.5px;
-  font-weight: 500;
-  color: #6b7a90;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.accountGuestCard {
+  padding: 20px 16px;
+}
+
+.accountGuestBenefits {
+  margin: 0 0 16px;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: #2b2b2b;
+  font-size: 14px;
 }
 
 /* Plain progress (used outside the points card) */
@@ -1051,14 +1124,6 @@
   overflow-wrap: break-word;
 }
 
-.popularSection {
-  background: #ffffff;
-  border-radius: 20px;
-  padding: 16px 16px 14px;
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
-  border: 1px solid rgba(15, 23, 42, 0.06);
-}
-
 .popularHeader {
   display: flex;
   align-items: center;
@@ -1088,82 +1153,52 @@
   background: rgba(0, 52, 141, 0.08);
 }
 
-.popularList {
-  list-style: none;
-  margin: 0;
+.popularGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.popularGridCard {
+  background: #fff;
+  border-radius: 18px;
+  overflow: hidden;
+  border: 1px solid rgba(15, 23, 42, 0.06);
+  box-shadow: 0 10px 20px -16px rgba(15, 23, 42, 0.3);
   padding: 0;
+  text-align: left;
   display: flex;
   flex-direction: column;
-  gap: 10px;
 }
 
-.popularItem {
-  display: block;
-}
-
-.popularCard {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px;
-  border-radius: 14px;
-  background: #f8fafc;
-  border: 1px solid rgba(15, 23, 42, 0.06);
-  cursor: pointer;
-  text-align: left;
-  transition: background 160ms ease, transform 160ms ease;
-}
-
-.popularCard:hover {
-  background: #eef2ff;
-}
-
-.popularCard:active {
-  transform: scale(0.99);
-}
-
-.popularThumb {
-  flex: 0 0 auto;
-  width: 64px;
-  height: 64px;
-  border-radius: 12px;
+.popularGridImage {
+  height: 118px;
   background-color: #e2e8f0;
   background-size: cover;
   background-position: center;
   background-repeat: no-repeat;
 }
 
-.popularMeta {
+.popularGridBody {
+  flex: 1 1 auto;
+  padding: 10px 12px 12px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  min-width: 0;
+  gap: 3px;
 }
 
-.popularName {
-  font-weight: 500;
+.popularGridName {
+  font-size: 13.5px;
+  font-weight: 600;
   color: #0f172a;
-  font-size: 14px;
   line-height: 1.3;
 }
 
-.popularDesc {
-  color: #64748b;
-  font-size: 12px;
-  font-weight: 400;
-  line-height: 1.4;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-.popularPrice {
-  color: #00348d;
-  font-weight: 700;
+.popularGridPrice {
+  margin-top: auto;
   font-size: 13px;
-  margin-top: 2px;
+  font-weight: 700;
+  color: #00348d;
 }
 
 .adCarousel {
@@ -1181,28 +1216,6 @@
 
 .adCarousel.adCarouselHasImage {
   color: #ffffff;
-}
-
-.adCarousel.adCarouselHasImage::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(
-    180deg,
-    rgba(15, 23, 42, 0) 0%,
-    rgba(15, 23, 42, 0.55) 100%
-  );
-  pointer-events: none;
-}
-
-.adCarousel.adCarouselHasImage .adCarouselInner {
-  position: relative;
-  z-index: 1;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
-}
-
-.adCarousel.adCarouselHasImage .adCarouselBody {
-  opacity: 0.95;
 }
 
 .adCarousel.adCarouselHasImage .adCarouselDots {
@@ -1353,20 +1366,17 @@
   justify-content: center;
   padding: 0;
   border: none;
-  border-radius: 50%;
-  background: rgba(255, 255, 255, 0.85);
+  background: transparent;
   color: #1e293b;
-  box-shadow: 0 4px 12px -4px rgba(15, 23, 42, 0.25);
   cursor: pointer;
   z-index: 2;
-  backdrop-filter: blur(4px);
-  transition: background 150ms ease, transform 150ms ease, box-shadow 150ms ease;
+  opacity: 0.85;
+  transition: opacity 150ms ease, transform 150ms ease;
 }
 
 .adCarouselArrow:hover,
 .adCarouselArrow:focus-visible {
-  background: #ffffff;
-  box-shadow: 0 6px 16px -4px rgba(15, 23, 42, 0.32);
+  opacity: 1;
   outline: none;
 }
 
@@ -1375,8 +1385,8 @@
 }
 
 .adCarouselArrow svg {
-  width: 18px;
-  height: 18px;
+  width: 22px;
+  height: 22px;
 }
 
 .adCarouselArrowPrev {
@@ -1388,14 +1398,8 @@
 }
 
 .adCarousel.adCarouselHasImage .adCarouselArrow {
-  background: rgba(15, 23, 42, 0.45);
   color: #ffffff;
-  box-shadow: 0 4px 12px -4px rgba(0, 0, 0, 0.4);
-}
-
-.adCarousel.adCarouselHasImage .adCarouselArrow:hover,
-.adCarousel.adCarouselHasImage .adCarouselArrow:focus-visible {
-  background: rgba(15, 23, 42, 0.65);
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.55));
 }
 
 @media (max-width: 360px) {
@@ -1404,8 +1408,8 @@
     height: 32px;
   }
   .adCarouselArrow svg {
-    width: 16px;
-    height: 16px;
+    width: 20px;
+    height: 20px;
   }
   .adCarouselArrowPrev {
     left: 6px;
@@ -1473,6 +1477,10 @@
 }
 
 .productCard {
+  display: flex;
+  align-items: stretch;
+  gap: 12px;
+  padding: 10px;
   background: #fff;
   border: 1px solid #dde8fb;
   border-radius: 18px;
@@ -1480,20 +1488,25 @@
   box-shadow: 0 8px 18px rgba(0, 52, 141, 0.08);
 }
 
+/*
+ * The photo fills the card's full height, and every card has the same height
+ * (fixed title / description areas below), so the spacing around photos is
+ * identical from card to card.
+ */
 .productImage {
   position: relative;
-  height: 175px;
+  flex: 0 0 auto;
+  width: clamp(120px, 42%, 180px);
+  align-self: stretch;
+  min-height: 120px;
+  border-radius: 12px;
   background-color: #f1ece6;
   overflow: hidden;
 }
-.productImage::after {
-  content: '';
+/* Out of flow, so a photo's own shape never changes the card's height. */
+.productImageInner {
   position: absolute;
   inset: 0;
-  background: linear-gradient(180deg, rgba(20, 16, 14, 0.06), rgba(20, 16, 14, 0.35));
-  pointer-events: none;
-}
-.productImageInner {
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -1501,32 +1514,128 @@
 }
 
 .productBody {
-  padding: 12px;
-  display: grid;
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
   gap: 6px;
+  padding: 2px 8px 4px 0;
 }
 
+/*
+ * Title + description always take the same space: room for a two-line title,
+ * three description lines and "more…". A one-line title leaves its spare line
+ * below the description (above the price), not under the title.
+ */
+.productText {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: calc(16px * 1.25 * 2 + 6px + 13px * 1.4 * 4);
+}
+
+/* Titles stop at two lines (longer ones end in "…"). */
 .productBody strong {
   font-size: 16px;
+  line-height: 1.25;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
 }
 
-.productBody p {
+/* Description always takes three lines' space. */
+.productDesc p {
   margin: 0;
   color: #5f77a5;
   font-size: 13px;
+  line-height: 1.4;
+  height: calc(13px * 1.4 * 3);
+  overflow: hidden;
 }
 
+.productDescMore {
+  display: block;
+  color: #00348d;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.productImage .shipBadge {
+  top: 6px;
+  right: 6px;
+  padding: 3px 7px;
+  font-size: 10px;
+}
+
+.productImage .shopSoldOutBadge {
+  top: auto;
+  bottom: 6px;
+  left: 6px;
+}
+
+/* Card footer: points pill on the left, price on the right. */
 .productFoot {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   justify-content: space-between;
-  gap: 10px;
+  gap: 6px 8px;
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid #edf2fc;
 }
 
-.productFoot span {
+/* Sized by the card, not the screen: the two-up grid makes cards narrow. */
+.productBody {
+  container-type: inline-size;
+}
+
+/* Too narrow for pill + price side by side: price on top, pill beneath it. */
+@container (max-width: 184px) {
+  .productFoot {
+    flex-direction: column-reverse;
+    align-items: flex-end;
+  }
+}
+
+.productPrice {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  margin-left: auto;
+  text-align: right;
+}
+
+.productPriceValue {
   color: #00348d;
+  font-size: 17px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+
+.productPointsPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 9px 4px 7px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #fff6e5, #fdebc8);
+  border: 1px solid #f3d9a4;
+  color: #8a5a10;
+  font-size: 11.5px;
   font-weight: 700;
-  font-size: 14px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.productPointsStar {
+  color: #d99a22;
+  font-size: 11px;
 }
 
 .productFoot button {
@@ -1623,6 +1732,17 @@
   align-items: baseline;
   justify-content: space-between;
   gap: 10px;
+}
+
+/* The date and total are two spans in one child div — space them apart
+   instead of letting them run together ("…10:25 PMRM 159.00"). */
+.orderActiveHead > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  flex-wrap: wrap;
 }
 
 .orderQrBlock {
@@ -1807,6 +1927,13 @@
   color: #5873a4;
 }
 
+.accountPointsEarned {
+  margin-left: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #8a9bbd;
+}
+
 .tierTrack {
   display: flex;
   justify-content: space-between;
@@ -1842,6 +1969,42 @@
 
 .homeSummaryIcon--referral {
   background: linear-gradient(135deg, #60a5fa, #2563eb);
+}
+
+/* Home tab quick-stat tiles — same pattern as accountStatRow, sized for 4 across */
+.homeStatRow {
+  gap: 8px;
+}
+
+.homeStatRow .homeSummaryCard {
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+  padding: 10px 8px;
+}
+
+.homeStatRow .homeSummaryText {
+  align-items: center;
+}
+
+.homeStatRow .homeSummaryIcon {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+}
+
+.homeStatRow .homeSummaryIcon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.homeStatRow .homeSummaryLabel {
+  font-size: 11px;
+}
+
+.homeStatRow .homeSummaryValue {
+  font-size: 14px;
 }
 
 /* Personal info read-only view */
@@ -2519,14 +2682,6 @@ code {
   place-items: center;
 }
 
-.shopSearchCard .searchInput {
-  margin-bottom: 10px;
-}
-
-.shopCategoryChips {
-  margin-top: 4px;
-}
-
 .shopProductHit {
   text-align: left;
   cursor: pointer;
@@ -2537,11 +2692,57 @@ code {
 }
 
 .shopFromLabel {
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 600;
-  color: #7c6a59;
+  color: #8a9ab8;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  line-height: 1;
+}
+
+.shopProductHit--soldOut {
+  opacity: 0.6;
+}
+
+/* "Earn 82 pts · RM8.20 member cashback" under prices. */
+.shopCashback {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: #fdf3e2;
+  color: #7a4f12;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.shopCashbackIcon {
+  color: #c98a1b;
+  flex-shrink: 0;
+}
+
+.shopSoldOutBadge {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 1;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(20, 16, 14, 0.78);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.04em;
+}
+
+.shopSoldOutNotice {
+  margin: 0 0 10px;
+  color: #b3261e;
+  font-weight: 600;
 }
 
 .shopSectionTitle {
@@ -2555,6 +2756,28 @@ code {
   gap: 10px;
   flex-wrap: wrap;
   margin-bottom: 12px;
+}
+
+/* Pickup: pre-order for a day, or collect today from the shelf. */
+.orderTimingRow {
+  display: flex;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.orderTimingRow .shopFulfillmentChip:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.shopTodayStock {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: #15803d;
+}
+
+.shopTodayStock.is-out {
+  color: #64748b;
 }
 
 .shopFulfillmentChip {
@@ -2792,6 +3015,49 @@ code {
   gap: 28px;
 }
 
+.shopCartGroup {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+
+.shopCartGroupHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.shopCartGroupHead .shopSectionTitle {
+  margin: 0;
+}
+
+.shopCartGroupTag {
+  font-size: 12px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: #fef3c7;
+  color: #92400e;
+  white-space: nowrap;
+}
+
+.shopCartGroupTagOk {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.shopCartGroupNote {
+  margin: 0;
+}
+
+.shopCartGroupFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 14px;
+}
+
 .shopCartList {
   display: grid;
   gap: 10px;
@@ -2858,4 +3124,1180 @@ code {
   .shopPromoGrid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
+
+/* ---- PWA install banner (home tab) ---- */
+.installBanner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: #ffffff;
+  border: 1px solid rgba(0, 52, 141, 0.14);
+  border-radius: 14px;
+  padding: 10px 12px;
+  box-shadow: 0 6px 18px rgba(0, 52, 141, 0.06);
+}
+
+.installBannerIcon {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  flex-shrink: 0;
+  border: 1px solid rgba(0, 52, 141, 0.1);
+}
+
+.installBannerBody {
+  flex: 1;
+  min-width: 0;
+}
+
+.installBannerTitle {
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.installBannerText {
+  font-size: 12px;
+  color: #5873a4;
+  line-height: 1.3;
+}
+
+.installBannerActions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.installBannerInstall {
+  background: #00348d;
+  color: #ffffff;
+  border: none;
+  border-radius: 999px;
+  padding: 8px 14px;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.installBannerDismiss {
+  background: transparent;
+  border: none;
+  color: #94a3b8;
+  font-size: 20px;
+  line-height: 1;
+  padding: 4px 6px;
+}
+
+/* ---- Order progress tracker (Orders tab, active orders) ---- */
+
+.orderProgress {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  display: flex;
+  gap: 0;
+}
+
+.orderProgressStep {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  position: relative;
+  text-align: center;
+}
+
+/* Connector line between dots. */
+.orderProgressStep::before {
+  content: '';
+  position: absolute;
+  top: 7px;
+  left: -50%;
+  width: 100%;
+  height: 2px;
+  background: #e2e8f0;
+}
+
+.orderProgressStep:first-child::before {
+  display: none;
+}
+
+.orderProgressStep.is-done::before,
+.orderProgressStep.is-current::before {
+  background: #00348d;
+}
+
+.orderProgressDot {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 2px solid #cbd5e1;
+  position: relative;
+  z-index: 1;
+}
+
+.orderProgressStep.is-done .orderProgressDot {
+  background: #00348d;
+  border-color: #00348d;
+}
+
+.orderProgressStep.is-current .orderProgressDot {
+  border-color: #00348d;
+  box-shadow: 0 0 0 4px rgba(0, 52, 141, 0.15);
+}
+
+.orderProgressLabel {
+  font-size: 11px;
+  line-height: 1.25;
+  color: #64748b;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.orderProgressStep.is-current .orderProgressLabel,
+.orderProgressStep.is-done .orderProgressLabel {
+  color: #0f172a;
+  font-weight: 600;
+}
+
+.orderProgressTime {
+  font-size: 10px;
+  font-weight: 400;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+}
+
+.orderProgressCancelled {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+  font-size: 13px;
+}
+
+.orderCancelBtn {
+  margin-top: 10px;
+  width: 100%;
+  padding: 11px;
+  border: 1px solid #fecaca;
+  border-radius: 10px;
+  background: #fff;
+  color: #b91c1c;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.orderCancelBtn:disabled {
+  opacity: 0.55;
+}
+
+.orderHistoryCancelled {
+  margin: 4px 0 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: #b91c1c;
+}
+
+/* ---- Per-date availability shown under the pickup date picker ---- */
+
+.pickupAvailability {
+  margin-top: 10px;
+  display: grid;
+  gap: 4px;
+}
+
+.pickupAvailability p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.pickupAvailOk {
+  color: #15803d;
+}
+
+.pickupAvailShort {
+  color: #b45309;
+  font-weight: 600;
+}
+
+/* Early-order cake discount, under the pickup date. */
+.earlyOrderHint {
+  margin: 6px 0 0;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  color: #64748b;
+}
+
+.earlyOrderHint--on {
+  color: #047857;
+  font-weight: 600;
+}
+
+/* Orders page: what the member has saved by being a member */
+.savingsCard {
+  background: linear-gradient(135deg, #ecfdf5 0%, #d1fae5 100%);
+  border-color: #a7f3d0;
+  box-shadow: 0 10px 24px rgba(5, 150, 105, 0.1);
+}
+
+.savingsLabel {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #047857;
+}
+
+.savingsValue {
+  margin: 4px 0 2px;
+  font-size: 32px;
+  font-weight: 800;
+  line-height: 1.1;
+  color: #065f46;
+}
+
+.savingsCaption,
+.savingsSplit {
+  margin: 2px 0 0;
+  color: #047857;
+}
+
+.savingsSplit {
+  font-size: 12px;
+  opacity: 0.85;
+}
+
+/* Credit top-up screen (opened from the Credits tile) */
+.topUpOverlay {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  background: rgba(15, 23, 42, 0.62);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.topUpSheet {
+  position: relative;
+  width: min(480px, 100%);
+  max-height: 92vh;
+  overflow-y: auto;
+  background: #ffffff;
+  border-radius: 24px 24px 0 0;
+  padding: 24px 20px 28px;
+  display: grid;
+  gap: 10px;
+  box-shadow: 0 -16px 40px -12px rgba(0, 52, 141, 0.35);
+}
+
+@media (min-width: 560px) {
+  .topUpOverlay {
+    align-items: center;
+  }
+  .topUpSheet {
+    border-radius: 24px;
+    max-height: 88vh;
+  }
+}
+
+.topUpClose {
+  position: absolute;
+  top: 12px;
+  right: 14px;
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 50%;
+  background: #f1f5f9;
+  color: #334155;
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.topUpTitle {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 800;
+  color: #0f172a;
+}
+
+.topUpBalance {
+  margin: 0;
+  font-size: 14px;
+  color: #475569;
+}
+
+.topUpBalance strong {
+  color: #00348d;
+}
+
+.topUpSection {
+  margin: 8px 0 0;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: #64748b;
+}
+
+.topUpUnavailable {
+  margin: 8px 0 0;
+  padding: 14px;
+  border-radius: 14px;
+  background: #f8fafc;
+  color: #475569;
+}
+
+.topUpTiers {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 10px;
+}
+
+.topUpTier {
+  display: grid;
+  gap: 2px;
+  justify-items: center;
+  padding: 12px 8px;
+  border: 1.5px solid #dde8fb;
+  border-radius: 16px;
+  background: #fff;
+  cursor: pointer;
+  font: inherit;
+  text-align: center;
+}
+
+.topUpTier--active {
+  border-color: #00348d;
+  background: #eef4ff;
+  box-shadow: 0 0 0 2px rgba(0, 52, 141, 0.15);
+}
+
+.topUpTierPay {
+  font-size: 18px;
+  font-weight: 800;
+  color: #0f172a;
+}
+
+.topUpTierBonus {
+  font-size: 12px;
+  font-weight: 700;
+  color: #047857;
+}
+
+.topUpTierGet {
+  font-size: 12px;
+  color: #64748b;
+}
+
+.topUpAmount {
+  display: grid;
+  gap: 6px;
+}
+
+.topUpAmountField {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border: 1.5px solid #dde8fb;
+  border-radius: 14px;
+  font-size: 18px;
+  font-weight: 700;
+  color: #475569;
+}
+
+.topUpAmountField:focus-within {
+  border-color: #00348d;
+}
+
+.topUpAmountField input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  font: inherit;
+  color: #0f172a;
+  background: transparent;
+}
+
+.topUpRange {
+  margin: 0;
+}
+
+.topUpRange--bad {
+  color: #b91c1c;
+}
+
+.topUpSummary {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: #f8fafc;
+}
+
+.topUpSummaryRow {
+  display: flex;
+  justify-content: space-between;
+  font-size: 14px;
+  color: #475569;
+}
+
+.topUpSummaryRow--bonus {
+  color: #047857;
+}
+
+.topUpSummaryRow--total {
+  padding-top: 6px;
+  border-top: 1px solid #e2e8f0;
+  font-size: 16px;
+  color: #0f172a;
+}
+
+.topUpChannels {
+  display: grid;
+  gap: 8px;
+}
+
+.topUpChannel {
+  padding: 11px 14px;
+  border: 1.5px solid #dde8fb;
+  border-radius: 12px;
+  background: #fff;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.topUpChannel--active {
+  border-color: #00348d;
+  background: #eef4ff;
+}
+
+.topUpPay {
+  margin-top: 6px;
+  padding: 14px;
+  border: 0;
+  border-radius: 14px;
+  background: #00348d;
+  color: #fff;
+  font: inherit;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.topUpPay:disabled {
+  background: #cbd5e1;
+  cursor: not-allowed;
+}
+
+.topUpGhost {
+  padding: 12px;
+  border: 0;
+  background: transparent;
+  color: #00348d;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.topUpDemo {
+  display: grid;
+  gap: 10px;
+}
+
+.topUpDemoNote {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 13px;
+}
+
+.topUpOutcome {
+  display: grid;
+  gap: 10px;
+  justify-items: center;
+  padding: 10px 0 4px;
+  text-align: center;
+}
+
+.topUpOutcomeIcon {
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  font-size: 30px;
+  font-weight: 800;
+  color: #fff;
+}
+
+.topUpOutcomeIcon--ok {
+  background: #059669;
+}
+
+.topUpOutcomeIcon--bad {
+  background: #dc2626;
+}
+
+.topUpOutcomeTotal {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 800;
+  color: #065f46;
+}
+
+.topUpOutcome .topUpPay {
+  width: 100%;
+}
+
+/* ---- Delivery at checkout ---- */
+.deliveryForm textarea,
+.deliveryForm input {
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+  padding: 10px 12px;
+  border: 1px solid #d6dbe6;
+  border-radius: 10px;
+  background: #fff;
+}
+
+.deliveryForm textarea {
+  resize: vertical;
+}
+
+.deliveryArrange {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.deliveryArrangeTitle {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.deliveryChoice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid #d6dbe6;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.deliveryChoice input {
+  margin-top: 3px;
+}
+
+.deliveryChoice span {
+  display: grid;
+  gap: 2px;
+  font-size: 14px;
+}
+
+.deliveryChoice small {
+  color: #64748b;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.deliveryNotice {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid #fde68a;
+  border-radius: 10px;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.deliverySupportBtn {
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid #16a34a;
+  border-radius: 999px;
+  color: #15803d;
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.checkoutAddons {
+  display: grid;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #e4e9f5;
+}
+
+.checkoutAddonsTitle {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.checkoutAddon {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid #d6dbe6;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.checkoutAddonPick {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.checkoutAddonStepper {
+  flex: 0 0 auto;
+}
+
+.checkoutAddonPrice {
+  flex: 0 0 auto;
+  min-width: 56px;
+  text-align: right;
+}
+
+.checkoutAddonText {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+  font-size: 14px;
+}
+
+.checkoutAddonText small {
+  color: #64748b;
+  font-size: 12px;
+}
+
+.checkoutAddonPrice {
+  color: #00348d;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.deliveryBlock {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  background: #f8fafc;
+}
+
+.deliveryBlockTitle {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.shopFulfillOption {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  text-align: left;
+  border-radius: 12px;
+}
+
+.shopFulfillOption small {
+  font-size: 11px;
+  font-weight: 400;
+  opacity: 0.75;
+}
+
+.shopFulfillOptionShip {
+  border-style: dashed;
+}
+
+.shippingPanel {
+  border: 1px solid #86efac;
+  background: #f0fdf4;
+  border-radius: 12px;
+  padding: 12px;
+  margin-top: 10px;
+}
+
+.shippingPanelHead {
+  display: grid;
+  gap: 2px;
+  margin-bottom: 10px;
+  font-size: 13px;
+  color: #166534;
+}
+
+.shippingFeeBox {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed #86efac;
+}
+
+.shippingFeeRow {
+  display: flex;
+  justify-content: space-between;
+  font-size: 14px;
+}
+
+.shippingFeeHint {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: #92400e;
+}
+
+.shippingFeeHintOk {
+  color: #166534;
+}
+
+.groupFulfil {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid #e5e7eb;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.groupFulfilTitle {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.groupFulfilNote {
+  margin: 0;
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.fulfilSummary {
+  display: grid;
+  gap: 6px;
+}
+
+.fulfilSummaryHead {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.addressBook, .addressPicker {
+  display: grid;
+  gap: 8px;
+}
+
+.addressBookHead {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.addressCard {
+  display: grid;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid #e5e7eb;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.addressCardTop {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.addressCardPick {
+  grid-template-columns: auto 1fr auto;
+  align-items: start;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.addressCardBody {
+  display: grid;
+  gap: 2px;
+}
+
+.addressCardSelected {
+  border-color: #16a34a;
+  background: #f0fdf4;
+}
+
+.addressCardDisabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.addressTag {
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: #f3f4f6;
+  color: #374151;
+}
+
+.addressTagDefault {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.addressActions {
+  display: flex;
+  gap: 14px;
+}
+
+.addressForm {
+  display: grid;
+  gap: 10px;
+  padding: 10px 0;
+}
+
+.addressLabelRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.addressDefaultRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+}
+
+.addressSummary {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid #e5e7eb;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.shipBadge {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+  color: #6b7280;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.shipBadgeOk {
+  background: #16a34a;
+  color: #fff;
+}
+
+.shopNotice {
+  display: grid;
+  gap: 2px;
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border: 1px solid #fcd34d;
+  border-radius: 12px;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 13px;
+}
+
+.pickupGrid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 10px;
+}
+
+.pickupGrid > p {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+.pickupField {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pickupField input,
+.pickupField select {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+/* Dropdowns and text areas in form grids look like the text inputs beside them. */
+.shopFieldGrid select,
+.shopFieldGrid textarea {
+  border: 1px solid #d7e3fb;
+  border-radius: 12px;
+  padding: 12px;
+  font-size: 14px;
+  font-family: inherit;
+  color: inherit;
+  background-color: #fff;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.shopFieldGrid select {
+  appearance: none;
+  -webkit-appearance: none;
+  min-height: 46px;
+  padding-right: 36px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2347608f' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  background-size: 14px;
+}
+
+.shopFieldGrid select:focus,
+.shopFieldGrid textarea:focus {
+  outline: none;
+  border-color: #00348d;
+  box-shadow: 0 0 0 3px rgba(0, 52, 141, 0.18);
+}
+
+.shopFieldGrid select:disabled {
+  opacity: 0.6;
+}
+
+.pickupField input[type="date"] {
+  min-height: 46px;
+}
+
+/* ---------------------------------------------------------------------------
+ * Shop availability tabs: "In store today" / "Pre-order".
+ *
+ * A segmented control, deliberately NOT another pill row — the flavour chips
+ * below it filter within whichever side is showing, and two identical-looking
+ * rows would not read as "mode, then filter". It sits straight on the page
+ * ground rather than inside a pmCard: a white card around navigation reads as
+ * content and costs a row of padding the products want.
+ * ------------------------------------------------------------------------- */
+.shopAvailTabs {
+  display: flex;
+  gap: 3px;
+  padding: 3px;
+  background: #e6ecf8;
+  border-radius: 12px;
+}
+
+.shopAvailTab {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.shopAvailTab.is-on {
+  background: #00348d;
+  box-shadow: 0 1px 3px rgba(0, 52, 141, 0.3);
+}
+
+.shopAvailTabName {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.15;
+  color: #27416e;
+}
+
+.shopAvailTab.is-on .shopAvailTabName {
+  color: #fff;
+}
+
+/* The second line carries the fact that would otherwise need its own
+ * paragraph: the ready time, or the earliest bookable date. On the inactive
+ * tab it doubles as a preview of what switching would give. */
+.shopAvailTabNote {
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: #5a7099;
+}
+
+.shopAvailTab.is-on .shopAvailTabNote {
+  color: #bcd2f5;
+}
+
+/* One badge per card, never two: see the comment where `badge` is built. */
+.shopAvailBadge {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 1;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #fff;
+}
+
+.shopAvailBadge--today {
+  background: #15803d;
+}
+
+/* Brown, not amber: it must differ from the green in lightness as well as hue
+ * so the two are still tellable apart without relying on colour. */
+.shopAvailBadge--notice {
+  background: #7a4f12;
+}
+
+/* A sold-out card already carries the dark badge; never stack ours on it. */
+.shopProductHit--soldOut .shopAvailBadge {
+  display: none;
+}
+
+.shopCardStock {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: #15803d;
+}
+
+/* The default tab empties at the cut-off, on a closed day, and when the
+ * kitchen sells out — so it explains which, and offers the way on. */
+.shopAvailEmpty {
+  text-align: center;
+}
+
+.shopAvailEmptyIcon {
+  display: inline-flex;
+  width: 46px;
+  height: 46px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: #eef2fb;
+  color: #5f77a5;
+}
+
+.shopAvailEmptyTitle {
+  margin: 11px 0 6px;
+  font-size: 16px;
+  line-height: 1.3;
+  color: #142a52;
+}
+
+.shopAvailEmptyCta {
+  display: block;
+  width: 100%;
+  margin-top: 15px;
+}
+
+.shopAvailEmptyFoot {
+  margin-top: 10px;
+}
+
+/*
+ * The flavour chips under the availability tabs. One scrolling row, never
+ * wrapping: at 375px five chips wrap to two rows, and the second row is pure
+ * chrome pushed in front of the products. The last chip clipping at the edge
+ * is the scroll affordance.
+ *
+ * No card around them — these are navigation, and a white panel with padding
+ * and a shadow reads as content.
+ */
+.shopFilterRow {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  /* Full-bleed scroll, but the first and last chip still line up with the
+   * page gutter. */
+  margin: 8px -16px 0;
+  padding: 0 16px 2px;
+}
+
+.shopFilterRow::-webkit-scrollbar {
+  display: none;
+}
+
+.shopFilterRow .chip {
+  flex: 0 0 auto;
+  padding: 6px 11px;
+  white-space: nowrap;
+}
+
+/*
+ * "No cakes on the shelf right now", shown above the counter items.
+ *
+ * Not a full empty state: the today tab is never actually empty, because
+ * cookies and drinks are always on the counter. Without this the member sees
+ * a shop with no cakes in it and no reason why.
+ */
+.shopNoCakesNote {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid #c3d4f2;
+  border-radius: 14px;
+  background: #f5f9ff;
+}
+
+.shopNoCakesNote strong {
+  display: block;
+  font-size: 13px;
+  line-height: 1.3;
+  color: #142a52;
+}
+
+.shopNoCakesNote p {
+  margin: 2px 0 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #41598a;
+}
+
+.shopNoCakesNote button {
+  flex: 0 0 auto;
+  padding: 8px 12px;
+  font-size: 12px;
+  border-radius: 10px;
 }

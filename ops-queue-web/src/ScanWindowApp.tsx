@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { completeQueueOrder } from './api';
+import { HomeBar } from './HomeBar';
 import { OpsLoginScreen } from './OpsLoginScreen';
 import { ScanCollectModal } from './ScanCollectModal';
 import { defaultBase, readStoredKey } from './opsSession';
@@ -7,7 +8,7 @@ import { useOpsAuth } from './useOpsAuth';
 import { formatOrderPickupLabel } from './orderRef';
 
 /**
- * Minimal app for `window.open(..., '#/scan')` — same origin as queue so ops API key in localStorage works.
+ * Minimal app for `window.open(..., '#/scan')` — same origin as queue so the saved sign-in in localStorage works.
  */
 export function ScanWindowApp() {
   const { state: authState, signIn } = useOpsAuth();
@@ -46,7 +47,7 @@ export function ScanWindowApp() {
     return (
       <OpsLoginScreen
         title="Scan to collect"
-        lead="Sign in with OPS_QUEUE_API_KEY before scanning pickup QR codes."
+        lead="Sign in with your admin email and password — the same account as the admin dashboard."
         checking={authState.status === 'checking'}
         onSubmit={signIn}
         footer={
@@ -59,19 +60,22 @@ export function ScanWindowApp() {
   }
 
   return (
-    <div className="scanWindowPage">
-      {flash ? (
-        <p className="scanFlash" role="status">
-          {flash}
-        </p>
-      ) : null}
-      <ScanCollectModal
-        open
-        variant="standalone"
-        closeOnCollect={false}
-        onClose={() => window.close()}
-        onCollect={onCollect}
-      />
-    </div>
+    <>
+      <HomeBar title="Scan QR" />
+      <div className="scanWindowPage">
+        {flash ? (
+          <p className="scanFlash" role="status">
+            {flash}
+          </p>
+        ) : null}
+        <ScanCollectModal
+          open
+          variant="standalone"
+          closeOnCollect={false}
+          onClose={() => window.close()}
+          onCollect={onCollect}
+        />
+      </div>
+    </>
   );
 }

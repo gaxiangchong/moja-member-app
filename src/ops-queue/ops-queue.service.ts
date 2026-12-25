@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import {
@@ -13,8 +14,21 @@ import {
 import { shopCalendarYmd } from '../bento/bento-shop-date.util';
 import { parseDateOnly } from '../bento/bento-weekly.util';
 import { parseKitchenPickupCodeInput } from '../customers/kitchen-pickup-code.util';
+import { OrderNotificationService } from '../notifications/order-notification.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { LoyaltyService } from '../loyalty/loyalty.service';
+import { WalletService } from '../wallet/wallet.service';
 import { ReportingSettingsService } from '../admin/reporting-settings.service';
+import {
+  ORDER_STATUS,
+  OPEN_ORDER_STATUSES,
+  canTransitionOrder,
+  type OrderStatus,
+} from '../orders/order-status';
+import {
+  ProductStockService,
+  orderStockDay,
+} from '../orders/product-stock.service';
 
 function fulfillmentLines(raw: Prisma.JsonValue | null): string[] {
   if (raw == null) return [];
@@ -71,15 +85,21 @@ function emptyBentoPackSummary(): BentoPackSummary {
 
 @Injectable()
 export class OpsQueueService {
+  private readonly logger = new Logger(OpsQueueService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly reportingSettings: ReportingSettingsService,
+    private readonly productStock: ProductStockService,
+    private readonly orderNotices: OrderNotificationService,
+    private readonly wallet: WalletService,
+    private readonly loyalty: LoyaltyService,
   ) {}
 
   async listOrders() {
     const [pending, history] = await Promise.all([
       this.prisma.customerOrder.findMany({
-        where: { status: 'placed' },
+        where: { status: { in: OPEN_ORDER_STATUSES } },
         orderBy: { placedAt: 'asc' },
         take: 80,
         include: {
@@ -90,7 +110,7 @@ export class OpsQueueService {
         },
       }),
       this.prisma.customerOrder.findMany({
-        where: { status: 'completed' },
+        where: { status: ORDER_STATUS.COMPLETED },
         orderBy: { completedAt: 'desc' },
         take: 80,
         include: {
@@ -106,7 +126,16 @@ export class OpsQueueService {
       id: o.id,
       orderNumber: o.orderNumber,
       placedAt: o.placedAt.toISOString(),
+      preparingAt: o.preparingAt?.toISOString() ?? null,
+      readyAt: o.readyAt?.toISOString() ?? null,
       completedAt: o.completedAt?.toISOString() ?? null,
+      cancelledAt: o.cancelledAt?.toISOString() ?? null,
+      cancelReason: o.cancelReason,
+      fulfilmentType: o.fulfilmentType,
+      scheduledDate: o.scheduledDate?.toISOString().slice(0, 10) ?? null,
+      scheduledSlot: o.scheduledSlot,
+      deliveryFeeCents: o.deliveryFeeCents,
+      deliveryMethod: o.deliveryMethod ?? 'LOCAL',
       totalCents: o.totalCents,
       status: o.status,
       fulfillmentSummary: fulfillmentLines(o.fulfillmentSummary),
@@ -170,10 +199,29 @@ export class OpsQueueService {
     };
   }
 
-  async completeOrder(id: string) {
+  /**
+   * Moves an order along the kitchen lifecycle
+   * (placed → preparing → ready → completed, or cancelled).
+   *
+   * The `updateMany` carries the expected current status, so two staff
+   * tapping the same button on different tablets cannot both apply the
+   * transition — the second finds zero rows updated and is told the order
+   * already moved on.
+   */
+  async setOrderStatus(
+    id: string,
+    next: OrderStatus,
+    opts: { reason?: string; staffCode?: string } = {},
+  ) {
     const existing = await this.prisma.customerOrder.findUnique({
       where: { id },
-      select: { id: true, status: true },
+      select: {
+        id: true,
+        status: true,
+        fulfilmentType: true,
+        scheduledDate: true,
+        placedAt: true,
+      },
     });
     if (!existing) {
       throw new NotFoundException({
@@ -181,25 +229,102 @@ export class OpsQueueService {
         message: 'Order not found',
       });
     }
-    if (existing.status !== 'placed') {
+    if (!canTransitionOrder(existing.status, next)) {
       throw new BadRequestException({
-        code: 'ORDER_NOT_ACTIVE',
-        message: 'Order is not in the active queue',
+        code: 'ORDER_TRANSITION_INVALID',
+        message: `Cannot move an order from ${existing.status} to ${next}.`,
       });
     }
-    return this.prisma.customerOrder.update({
+
+    const now = new Date();
+    const timestamps: Prisma.CustomerOrderUpdateManyMutationInput = {
+      status: next,
+      ...(next === ORDER_STATUS.PREPARING ? { preparingAt: now } : {}),
+      ...(next === ORDER_STATUS.READY ? { readyAt: now } : {}),
+      ...(next === ORDER_STATUS.COMPLETED ? { completedAt: now } : {}),
+      ...(next === ORDER_STATUS.CANCELLED
+        ? {
+            cancelledAt: now,
+            cancelReason: opts.reason?.trim()?.slice(0, 200) ?? null,
+          }
+        : {}),
+    };
+
+    const updated = await this.prisma.customerOrder.updateMany({
+      where: { id, status: existing.status },
+      data: timestamps,
+    });
+    if (updated.count === 0) {
+      throw new BadRequestException({
+        code: 'ORDER_ALREADY_MOVED',
+        message:
+          'Another device already updated this order. Refresh to see it.',
+      });
+    }
+
+    // Cancelling frees the day's reserved stock for someone else to buy.
+    if (next === ORDER_STATUS.CANCELLED) {
+      const lines = await this.prisma.customerOrderLine.findMany({
+        where: { orderId: id },
+        select: { productId: true, variantLabel: true, qty: true },
+      });
+      await this.productStock
+        .releaseForOrderLines(lines, orderStockDay(existing))
+        .catch((err) =>
+          this.logger.error(
+            `Stock release failed for cancelled order ${id}: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          ),
+        );
+    }
+
+    // A cancelled or refunded order that was paid with credits gives them back
+    // (at most once, whichever path gets there first).
+    if (next === ORDER_STATUS.CANCELLED || next === ORDER_STATUS.REFUNDED) {
+      await this.wallet
+        .refundOrderCredits(
+          id,
+          next === ORDER_STATUS.REFUNDED ? 'Order refunded' : 'Order cancelled',
+        )
+        .catch((err) =>
+          this.logger.error(
+            `Credit refund failed for order ${id}: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          ),
+        );
+    }
+
+    if (next === ORDER_STATUS.CANCELLED || next === ORDER_STATUS.REFUNDED) {
+      await this.loyalty
+        .refundRewardForOrder(id)
+        .catch((err) =>
+          this.logger.error(
+            `Reward points refund failed for order ${id}: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          ),
+        );
+    }
+
+    if (next === ORDER_STATUS.READY) {
+      void this.orderNotices.notify(id, 'ready');
+    } else if (next === ORDER_STATUS.CANCELLED) {
+      void this.orderNotices.notify(id, 'cancelled');
+    }
+
+    return this.prisma.customerOrder.findUniqueOrThrow({
       where: { id },
-      data: {
-        status: 'completed',
-        completedAt: new Date(),
-      },
       include: {
-        customer: {
-          select: { phoneE164: true, displayName: true },
-        },
+        customer: { select: { phoneE164: true, displayName: true } },
         lines: true,
       },
     });
+  }
+
+  async completeOrder(id: string) {
+    return this.setOrderStatus(id, ORDER_STATUS.COMPLETED);
   }
 
   async completeOrderByNumber(orderNumber: number) {
@@ -246,7 +371,10 @@ export class OpsQueueService {
     return customer;
   }
 
-  private async loadTodayBentoDeliveries(customerId: string, deliveryDateIso: string) {
+  private async loadTodayBentoDeliveries(
+    customerId: string,
+    deliveryDateIso: string,
+  ) {
     const deliveryDate = parseDateOnly(deliveryDateIso);
     return this.prisma.bentoDeliveryDay.findMany({
       where: {
@@ -324,7 +452,10 @@ export class OpsQueueService {
     const code = this.resolveKitchenPickupCode(rawCode);
     const customer = await this.findCustomerByKitchenPickupCode(code);
     const deliveryDate = shopCalendarYmd();
-    const deliveries = await this.loadTodayBentoDeliveries(customer.id, deliveryDate);
+    const deliveries = await this.loadTodayBentoDeliveries(
+      customer.id,
+      deliveryDate,
+    );
     const scheduled = deliveries.filter(
       (d) => d.status === BentoDeliveryStatus.SCHEDULED,
     );

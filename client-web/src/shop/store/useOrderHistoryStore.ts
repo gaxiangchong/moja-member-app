@@ -14,7 +14,23 @@ export type PastOrder = {
   id: string;
   orderNumber?: number;
   placedAt: string;
+  preparingAt?: string | null;
+  readyAt?: string | null;
   completedAt?: string | null;
+  cancelledAt?: string | null;
+  cancelReason?: string | null;
+  fulfilmentType?: 'IN_STORE' | 'PICKUP' | 'DELIVERY';
+  scheduledDate?: string | null;
+  scheduledSlot?: string | null;
+  deliveryFeeCents?: number;
+  deliveryMethod?: 'LOCAL' | 'SHIPPING';
+  delivery?: {
+    address: string;
+    contactName: string | null;
+    contactPhone: string | null;
+    arrangement: 'SELF' | 'MOJA' | null;
+  } | null;
+  cancellable?: boolean;
   status?: string;
   totalCents: number;
   fulfillmentSummary: string[];

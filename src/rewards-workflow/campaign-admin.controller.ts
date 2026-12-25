@@ -6,6 +6,7 @@ import {
   Param,
   Patch,
   Post,
+  Put,
   Query,
   UseGuards,
 } from '@nestjs/common';
@@ -15,15 +16,37 @@ import { AdminAuthGuard } from '../admin-auth/guards/admin-auth.guard';
 import { AdminPermissionsGuard } from '../admin-auth/guards/admin-permissions.guard';
 import { P } from '../admin-auth/permissions';
 import type { AdminAuthState } from '../admin-auth/types/admin-auth.types';
+import { BirthdayGateService } from './birthday-gate.service';
+import { CampaignAutomationService } from './campaign-automation.service';
 import { CampaignBuilderService } from './campaign-builder.service';
 import { CreateCampaignFromTemplateDto } from './dto/create-campaign-from-template.dto';
 import { IssueVoucherToCustomerDto } from './dto/issue-voucher-to-customer.dto';
 import { UpdateCampaignDto } from './dto/update-campaign.dto';
+import { VoucherExpiryService } from './voucher-expiry.service';
 
 @Controller('admin/campaigns')
 @UseGuards(AdminAuthGuard, AdminPermissionsGuard)
 export class CampaignAdminController {
-  constructor(private readonly builder: CampaignBuilderService) {}
+  constructor(
+    private readonly builder: CampaignBuilderService,
+    private readonly automation: CampaignAutomationService,
+    private readonly expiry: VoucherExpiryService,
+    private readonly birthdayGate: BirthdayGateService,
+  ) {}
+
+  // Declared before ':campaignId' so the literal path wins over the param route.
+  /** Days a member must have been signed up before a birthday voucher counts. */
+  @Get('birthday-gate')
+  @RequirePermissions(P.VOUCHER_READ)
+  getBirthdayGate() {
+    return this.birthdayGate.getSettings();
+  }
+
+  @Put('birthday-gate')
+  @RequirePermissions(P.VOUCHER_UPDATE)
+  setBirthdayGate(@Body() body: unknown) {
+    return this.birthdayGate.setSettings(body);
+  }
 
   @Get('templates')
   @RequirePermissions(P.VOUCHER_READ)
@@ -81,6 +104,28 @@ export class CampaignAdminController {
     return this.builder.updateCampaign(campaignId, dto);
   }
 
+  /**
+   * Runs the birthday, win-back and all-members sweeps right now instead of
+   * waiting for the schedule. Safe to press repeatedly: nobody is ever issued
+   * the same automatic voucher twice.
+   */
+  @Post('run-automation')
+  @RequirePermissions(P.VOUCHER_CREATE)
+  runAutomation(@CurrentAdmin() _auth: AdminAuthState) {
+    return this.automation.runAllNow();
+  }
+
+  /**
+   * Marks every voucher whose date has passed as EXPIRED, instead of waiting
+   * for the nightly sweep. Safe to press repeatedly: it only ever moves a
+   * voucher that has already run out, and never one held by a live checkout.
+   */
+  @Post('run-expiry')
+  @RequirePermissions(P.VOUCHER_CREATE)
+  runExpiry() {
+    return this.expiry.runSweep();
+  }
+
   @Post(':campaignId/issue/:customerId')
   @RequirePermissions(P.VOUCHER_CREATE)
   issueToCustomer(
@@ -136,7 +181,9 @@ export class CampaignAdminController {
   deleteCampaign(
     @Param('campaignId') campaignId: string,
     @CurrentAdmin() _auth: AdminAuthState,
+    /** `?force=true` confirms removing unused vouchers from members' wallets. */
+    @Query('force') force?: string,
   ) {
-    return this.builder.deleteCampaign(campaignId);
+    return this.builder.deleteCampaign(campaignId, force === 'true');
   }
 }

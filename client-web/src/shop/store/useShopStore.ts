@@ -1,7 +1,20 @@
 import { create } from 'zustand';
+import { persist } from 'zustand/middleware';
 
 import { cartSubtotalCents, computeDiscountCents } from '../lib/pricing';
-import type { CartLine, FulfillmentMethod, MockReward, MockVoucher } from '../types';
+import type {
+  CartLine,
+  DeliveryClass,
+  DeliveryDraft,
+  FulfillmentMethod,
+  MockReward,
+  MockVoucher,
+} from '../types';
+
+/** A line's delivery class. Carts saved before shipping existed have none: local, the safe default. */
+export function lineDeliveryClass(line: CartLine): DeliveryClass {
+  return line.deliveryClass ?? 'LOCAL_ONLY';
+}
 
 function newLineId(): string {
   return `L${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
@@ -9,9 +22,14 @@ function newLineId(): string {
 
 type ShopState = {
   cart: CartLine[];
+  /** The saved address (from the Account address book) chosen for delivery or shipping. */
+  selectedAddressId: string | null;
+  setSelectedAddressId: (id: string | null) => void;
   fulfillmentMethod: FulfillmentMethod | null;
   pickupDate: string | null;
   pickupTime: string | null;
+  /** Where a delivery goes. Kept after an order so the next one is quicker. */
+  delivery: DeliveryDraft;
   appliedVoucher: MockVoucher | null;
   appliedReward: MockReward | null;
 
@@ -23,6 +41,7 @@ type ShopState = {
     qty: number;
     variantLabel?: string;
     notes?: string;
+    deliveryClass?: DeliveryClass;
   }) => void;
   setLineQty: (lineId: string, qty: number) => void;
   removeLine: (lineId: string) => void;
@@ -41,6 +60,7 @@ type ShopState = {
   setFulfillmentMethod: (m: FulfillmentMethod | null) => void;
   setPickupDate: (isoDate: string | null) => void;
   setPickupTime: (timeHHmm: string | null) => void;
+  setDelivery: (patch: Partial<DeliveryDraft>) => void;
 
   applyVoucher: (v: MockVoucher | null) => void;
   applyReward: (r: MockReward | null) => void;
@@ -54,11 +74,20 @@ type ShopState = {
   getCartItemCount: () => number;
 };
 
-export const useShopStore = create<ShopState>((set, get) => ({
+// Persisted so a guest's cart survives a refresh or an in-app detour to
+// sign in at checkout — sign-in never navigates away from the page, but this
+// is cheap insurance against an accidental reload losing their cart.
+export const useShopStore = create<ShopState>()(
+  persist(
+    (set, get) => ({
   cart: [],
-  fulfillmentMethod: null,
+  selectedAddressId: null,
+  setSelectedAddressId: (id) => set({ selectedAddressId: id }),
+  // Self pickup is the default; the member can switch to delivery.
+  fulfillmentMethod: 'pickup',
   pickupDate: null,
   pickupTime: null,
+  delivery: { address: '', contactName: '', contactPhone: '', arrangement: null },
   appliedVoucher: null,
   appliedReward: null,
 
@@ -92,8 +121,16 @@ export const useShopStore = create<ShopState>((set, get) => ({
       qty: input.qty,
       variantLabel: variant,
       notes,
+      deliveryClass: input.deliveryClass,
     };
-    set({ cart: [...cart, line] });
+    // A cake can't be posted: a shipping choice made for cookies falls back to pickup.
+    const method = get().fulfillmentMethod;
+    set({
+      cart: [...cart, line],
+      ...(method === 'shipping' && input.deliveryClass !== 'NATIONWIDE'
+        ? { fulfillmentMethod: 'pickup' as const }
+        : {}),
+    });
   },
 
   setLineQty: (lineId, qty) => {
@@ -126,7 +163,7 @@ export const useShopStore = create<ShopState>((set, get) => ({
     }));
     set({
       cart,
-      fulfillmentMethod: null,
+      fulfillmentMethod: 'pickup',
       pickupDate: null,
       pickupTime: null,
       appliedVoucher: null,
@@ -134,21 +171,18 @@ export const useShopStore = create<ShopState>((set, get) => ({
     });
   },
 
-  setFulfillmentMethod: (m) =>
-    set({
-      fulfillmentMethod: m,
-      ...(m === 'in_store' ? { pickupDate: null, pickupTime: null } : {}),
-    }),
+  setFulfillmentMethod: (m) => set({ fulfillmentMethod: m }),
 
   setPickupDate: (d) => set({ pickupDate: d }),
   setPickupTime: (t) => set({ pickupTime: t }),
+  setDelivery: (patch) => set({ delivery: { ...get().delivery, ...patch } }),
 
   applyVoucher: (v) => set({ appliedVoucher: v, appliedReward: null }),
   applyReward: (r) => set({ appliedReward: r, appliedVoucher: null }),
 
   resetCheckoutFields: () =>
     set({
-      fulfillmentMethod: null,
+      fulfillmentMethod: 'pickup',
       pickupDate: null,
       pickupTime: null,
       appliedVoucher: null,
@@ -158,7 +192,7 @@ export const useShopStore = create<ShopState>((set, get) => ({
   resetAfterOrder: () =>
     set({
       cart: [],
-      fulfillmentMethod: null,
+      fulfillmentMethod: 'pickup',
       pickupDate: null,
       pickupTime: null,
       appliedVoucher: null,
@@ -178,4 +212,30 @@ export const useShopStore = create<ShopState>((set, get) => ({
     return Math.max(0, sub - disc);
   },
   getCartItemCount: () => get().cart.reduce((n, l) => n + l.qty, 0),
-}));
+    }),
+    {
+      name: 'moja_shop_cart',
+      // Skip appliedVoucher/appliedReward — they reference member-specific
+      // promo data that can go stale across sessions; re-apply after reload.
+      partialize: (state) => ({
+        cart: state.cart,
+        fulfillmentMethod: state.fulfillmentMethod,
+        pickupDate: state.pickupDate,
+        pickupTime: state.pickupTime,
+        delivery: state.delivery,
+        selectedAddressId: state.selectedAddressId,
+      }),
+      // A saved cart may say "in_store" or "delivery" (no longer offered);
+      // a restored cart always starts at self pickup.
+      merge: (persisted, current) => {
+        const p = (persisted ?? {}) as Partial<ShopState>;
+        return {
+          ...current,
+          ...p,
+          fulfillmentMethod: 'pickup',
+          delivery: { ...current.delivery, ...(p.delivery ?? {}) },
+        };
+      },
+    },
+  ),
+);

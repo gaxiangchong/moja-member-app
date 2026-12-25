@@ -1,15 +1,18 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
+import { ScheduleModule } from '@nestjs/schedule';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { AdminModule } from './admin/admin.module';
 import { AuditModule } from './audit/audit.module';
 import { AuthModule } from './auth/auth.module';
+import { ReadinessModule } from './config/readiness.module';
+import { OrdersModule } from './orders/orders.module';
 import { CustomersModule } from './customers/customers.module';
 import { HealthController } from './health/health.controller';
 import { LoyaltyModule } from './loyalty/loyalty.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { RewardsModule } from './rewards/rewards.module';
-import { AdminDashboardController } from './ui/admin-dashboard.controller';
+import { AdminDashboardModule } from './ui/admin-dashboard.module';
 import { WalletModule } from './wallet/wallet.module';
 import { SegmentationModule } from './segmentation/segmentation.module';
 import { ImportExportModule } from './import-export/import-export.module';
@@ -28,6 +31,7 @@ import { MailerModule } from './mailer/mailer.module';
 @Module({
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
+    ScheduleModule.forRoot(),
     MetricsModule,
     ThrottlerModule.forRoot([
       {
@@ -56,7 +60,10 @@ import { MailerModule } from './mailer/mailer.module';
     BentoModule,
     BentoVoucherModule,
     MailerModule,
+    ReadinessModule,
+    OrdersModule,
+    AdminDashboardModule,
   ],
-  controllers: [HealthController, AdminDashboardController],
+  controllers: [HealthController],
 })
 export class AppModule {}

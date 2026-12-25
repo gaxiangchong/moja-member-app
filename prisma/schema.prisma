@@ -50,6 +50,8 @@ enum ImportBatchKind {
   LOYALTY_ADJUSTMENT
   VOUCHER_ASSIGNMENT
   TAGS
+  /// Customers exported from SalesPlay Back Office (links salesplay_customer_id).
+  SALESPLAY_CUSTOMERS
 }
 
 enum ImportBatchStatus {
@@ -331,8 +333,25 @@ model VoucherCampaign {
   applicableCategories   String[]           @default([]) @map("applicable_categories")
   applicableOutlets      String[]           @default([]) @map("applicable_outlets")
   applicableOrderTypes   VoucherOrderType[] @default([]) @map("applicable_order_types")
+  /// NEW_MEMBER | BIRTHDAY | REFERRAL_PURCHASE | REFERRAL_COUNT | INACTIVE_DAYS |
+  /// MIN_PURCHASE | ALL_MEMBERS. Null = manual issue only.
   autoCreditTrigger      String?            @map("auto_credit_trigger")
+  // Meaning depends on autoCreditTrigger:
+  //   BIRTHDAY          = days before the birthday the voucher appears (default 30)
+  //   REFERRAL_PURCHASE = max vouchers one referrer can earn (null = unlimited)
+  //   REFERRAL_COUNT    = referred friends (who have bought) needed to earn it
+  //   INACTIVE_DAYS     = days since the member's last purchase
+  //   MIN_PURCHASE      = order total in sen
+  // Unused for NEW_MEMBER / ALL_MEMBERS.
+  autoCreditThreshold    Int?               @map("auto_credit_threshold")
+  /// REFERRAL_PURCHASE only: the referred friend's first paid order must be at
+  /// least this much (sen, delivery excluded) for the referrer to earn the
+  /// voucher. Null or 0 = no minimum. Admin-configurable per campaign.
+  qualifyingMinSpend     Int?               @map("qualifying_min_spend")
   visibleInWallet        Boolean            @default(true) @map("visible_in_wallet")
+  /// Email members who agreed to marketing emails when they are issued this
+  /// voucher. The email describes the voucher but never contains its code.
+  emailOnIssue           Boolean            @default(false) @map("email_on_issue")
   tncText                String?            @map("tnc_text")
   isActive               Boolean            @default(true) @map("is_active")
   startsAt               DateTime?          @map("starts_at")
@@ -366,6 +385,15 @@ model Voucher {
   lockExpiresAt     DateTime?              @map("lock_expires_at")
   lockOrderId       String?                @map("lock_order_id") @db.Uuid
   visibleInWallet   Boolean                @default(true) @map("visible_in_wallet")
+  /// Why this voucher was issued, so automation can never issue the same one
+  /// twice: "welcome", "birthday:2026", "referral:<friend id>", "winback:<last
+  /// purchase date>". The unique index below is what makes that safe under
+  /// concurrent sweeps and retries. Null for hand-issued vouchers.
+  issueKey          String?                @map("issue_key") @db.VarChar(80)
+  /// "You've got a voucher" email: PENDING (queued at issue), SENDING, SENT,
+  /// FAILED or SKIPPED. Null = no email for this voucher.
+  issueEmailStatus  String?                @map("issue_email_status") @db.VarChar(16)
+  issueEmailAt      DateTime?              @map("issue_email_at")
   metadata          Json?
   createdAt         DateTime               @default(now()) @map("created_at")
   updatedAt         DateTime               @updatedAt @map("updated_at")
@@ -373,8 +401,10 @@ model Voucher {
   userRewards UserReward[]
   redemptions VoucherRedemption[]
 
+  @@unique([voucherCampaignId, customerId, issueKey])
   @@index([customerId, status, expiresAt])
   @@index([voucherCampaignId])
+  @@index([issueEmailStatus])
   @@map("vouchers")
 }
 
@@ -462,7 +492,7 @@ model Customer {
   address              String?        @map("address")
   preferredStore       String?        @map("preferred_store")
   signupSource         String         @default("otp") @map("signup_source")
-  memberTier           String         @default("standard") @map("member_tier")
+  memberTier           String         @default("silver") @map("member_tier")
   marketingConsent     Boolean        @default(false) @map("marketing_consent")
   notes                String?        @map("notes")
   tags                 String[]       @default([]) @map("tags")
@@ -487,6 +517,7 @@ model Customer {
   otpChallenges             OtpChallenge[]
   shopHandoffJtis           ShopHandoffJti[]
   orders                    CustomerOrder[]
+  addresses                 CustomerAddress[]
   paymentIntents            PaymentIntent[]
   userWalletBalance         UserWalletBalance?
   walletTransactions        WalletTransaction[]
@@ -507,6 +538,7 @@ model Customer {
   @@index([signupSource])
   @@index([memberTier])
   @@index([referredByCustomerId])
+  counterRedemptions CounterRedemption[]
   @@map("customers")
 }
 
@@ -524,12 +556,45 @@ model PaymentIntent {
   channelCode            String   @map("channel_code") @db.VarChar(64)
   idempotencyKey         String?  @unique @map("idempotency_key")
   xenditPaymentRequestId String?  @map("xendit_payment_request_id") @db.VarChar(128)
+  /// Wallet top-ups: the bonus credit promised when the payment started (sen),
+  /// fixed then so a later change to the offer cannot change what this payment earns.
+  bonusCents             Int      @default(0) @map("bonus_cents")
   metadata               Json?
   createdAt              DateTime @default(now()) @map("created_at")
   updatedAt              DateTime @updatedAt @map("updated_at")
 
   @@index([customerId, createdAt])
   @@map("payment_intents")
+}
+
+/// How the customer receives the order. Replaces parsing the free-text
+/// `fulfillment_summary` strings.
+enum OrderFulfilmentType {
+  IN_STORE
+  PICKUP
+  DELIVERY
+}
+
+/// A saved delivery / shipping address in the member's address book.
+model CustomerAddress {
+  id            String   @id @default(uuid()) @db.Uuid
+  customerId    String   @map("customer_id") @db.Uuid
+  customer      Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  /// Optional tag such as Home or Office.
+  label         String?  @db.VarChar(40)
+  recipientName String   @map("recipient_name") @db.VarChar(120)
+  phone         String   @db.VarChar(32)
+  line1         String   @db.VarChar(300)
+  city          String   @db.VarChar(80)
+  state         String   @db.VarChar(60)
+  /// 5-digit Malaysian postcode; local delivery is matched against it.
+  postcode      String   @db.VarChar(5)
+  isDefault     Boolean  @default(false) @map("is_default")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  @@index([customerId])
+  @@map("customer_addresses")
 }
 
 model CustomerOrder {
@@ -539,10 +604,49 @@ model CustomerOrder {
   /// Public pickup / order number (sequential). Shown on receipts, ops queue, and member QR.
   orderNumber             Int       @unique @default(autoincrement()) @map("order_number")
   totalCents              Int       @map("total_cents")
+  /// Delivery charged to the customer, already included in `totalCents`.
+  /// Excluded from loyalty points — see `finalizeShopOrderAfterPayment`.
+  deliveryFeeCents        Int       @default(0) @map("delivery_fee_cents")
+  /// A points reward redeemed on this order. The points are taken when the order
+  /// is created and given back (once) if it is cancelled, refunded or never paid.
+  rewardId                String?   @map("reward_id") @db.VarChar(64)
+  rewardTitle             String?   @map("reward_title") @db.VarChar(200)
+  rewardPointsSpent       Int       @default(0) @map("reward_points_spent")
+  rewardPointsRefundedAt  DateTime? @map("reward_points_refunded_at")
+  /// Early-order discount on whole cakes (sen), already taken off `totalCents`.
+  earlyOrderDiscountCents Int       @default(0) @map("early_order_discount_cents")
+  /// Delivery orders: where to, who to contact, and who books the courier.
+  deliveryAddress         String?   @map("delivery_address")
+  deliveryContactName     String?   @map("delivery_contact_name") @db.VarChar(120)
+  deliveryContactPhone    String?   @map("delivery_contact_phone") @db.VarChar(32)
+  /// SELF = the member books their own courier; MOJA = Moja Maison helps arrange one.
+  deliveryArrangement     String?   @map("delivery_arrangement") @db.VarChar(8)
+  /// DELIVERY orders only: LOCAL = a courier from the shop, SHIPPING = a parcel
+  /// anywhere in the country (nationwide products only). Null reads as LOCAL.
+  deliveryMethod          String?   @map("delivery_method") @db.VarChar(8)
+  /// Part of `totalCents` paid from the member's wallet credits (sen). Zero when paid by card/e-wallet.
+  paidWithCreditsCents    Int       @default(0) @map("paid_with_credits_cents")
+  /// Set once those credits have been returned to the wallet (cancel / refund), so it happens at most once.
+  creditsRefundedAt       DateTime? @map("credits_refunded_at")
+  /// Lifecycle value from `src/orders/order-status.ts` (ORDER_STATUS).
+  /// Kept as text, not a Postgres enum, because several reports filter it
+  /// from raw SQL.
   status                  String    @default("placed") @db.VarChar(32)
+  fulfilmentType          OrderFulfilmentType @default(PICKUP) @map("fulfilment_type")
+  /// Chosen collection / delivery day (null for in-store "right now" orders).
+  scheduledDate           DateTime? @map("scheduled_date") @db.Date
+  /// Slot start in 24h HH:mm, matching the shop's published pickup windows.
+  scheduledSlot           String?   @map("scheduled_slot") @db.VarChar(5)
+  /// Human-readable lines kept for receipts and historical orders; the
+  /// structured columns above are what code should read.
   fulfillmentSummary      Json?     @map("fulfillment_summary")
   placedAt                DateTime  @default(now()) @map("placed_at")
+  preparingAt             DateTime? @map("preparing_at")
+  readyAt                 DateTime? @map("ready_at")
+  /// Set when the order reaches `completed` (collected or delivered).
   completedAt             DateTime? @map("completed_at")
+  cancelledAt             DateTime? @map("cancelled_at")
+  cancelReason            String?   @map("cancel_reason") @db.VarChar(200)
   /// SalesPlay online_orders API system_unique_id after a successful push.
   salesplaySystemUniqueId String?   @map("salesplay_system_unique_id")
   salesplaySyncedAt       DateTime? @map("salesplay_synced_at")
@@ -551,7 +655,38 @@ model CustomerOrder {
 
   @@index([customerId, placedAt])
   @@index([status, placedAt])
+  /// Kitchen queue: "open orders for today / tomorrow, by slot".
+  @@index([scheduledDate, scheduledSlot])
   @@map("customer_orders")
+}
+
+/// Kitchen-declared availability of one product on one business day
+/// (Asia/Kuala_Lumpur), replacing the single global `shop_products.available_qty`.
+///
+/// `qty` is what the kitchen says it can make/has made for that day.
+/// `reservedQty` is how much is spoken for by paid orders (and by in-flight
+/// checkouts, which release on payment timeout). Sellable = qty - reservedQty.
+/// Rows are created on demand: a product with no row for a date falls back to
+/// `shop_products.available_qty` until the kitchen sets that day explicitly.
+model ProductStockDay {
+  id           String   @id @default(uuid()) @db.Uuid
+  productId    String   @map("product_id") @db.VarChar(160)
+  /// Catalog variant label ("6 inch", "8 inch", "Slice"); "" = whole product.
+  variant      String   @default("") @db.VarChar(80)
+  /// Business date in Asia/Kuala_Lumpur, matching how POS books its days.
+  businessDate DateTime @map("business_date") @db.Date
+  qty          Int      @default(0)
+  reservedQty  Int      @default(0) @map("reserved_qty")
+  /// Kitchen's physical recount at end of day (Phase 3 nightly reconcile).
+  /// Null until the kitchen submits a count for that day.
+  actualQty    Int?     @map("actual_qty")
+  reconciledAt DateTime? @map("reconciled_at")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  @@unique([productId, variant, businessDate])
+  @@index([businessDate])
+  @@map("product_stock_days")
 }
 
 /// UTC calendar date when back office closed books for that day (sales report).
@@ -714,10 +849,49 @@ model LoyaltyWallet {
   id           String   @id @default(uuid()) @db.Uuid
   customerId   String   @unique @map("customer_id") @db.Uuid
   customer     Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  /// Points the member can spend. Goes down when they redeem.
   pointsCached Int      @default(0) @map("points_cached")
+  /// Everything the member has ever earned (purchases and bonuses). Never goes down
+  /// when points are spent, so the membership tier is judged on this.
+  lifetimeEarnedPoints Int @default(0) @map("lifetime_earned_points")
   updatedAt    DateTime @updatedAt @map("updated_at")
 
   @@map("loyalty_wallets")
+}
+
+/// Points a cashier redeemed for a member at the counter. The discount is keyed
+/// into the till (SalesPlay) by hand; this row is the record of what was
+/// redeemed, by whom, and whether it was undone (points go back when it is).
+model CounterRedemption {
+  id                  String    @id @default(uuid()) @db.Uuid
+  customerId          String    @map("customer_id") @db.Uuid
+  customer            Customer  @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  rewardCatalogId     String?   @map("reward_catalog_id") @db.Uuid
+  rewardTitle         String    @map("reward_title") @db.VarChar(200)
+  pointsSpent         Int       @map("points_spent")
+  /// RM-off in sen for a cash voucher; null for a percentage one.
+  discountCents       Int?      @map("discount_cents")
+  percentageOff       Int?      @map("percentage_off")
+  minSpendCents       Int?      @map("min_spend_cents")
+  voucherId           String?   @map("voucher_id") @db.Uuid
+  voucherCode         String    @map("voucher_code") @db.VarChar(64)
+  /// ACTIVE, or UNDONE once the points were given back.
+  status              String    @default("ACTIVE") @db.VarChar(12)
+  /// How the cashier identified the member: QR (scanned) or PHONE (typed).
+  verification        String    @db.VarChar(8)
+  staffCode           String    @map("staff_code") @db.VarChar(32)
+  staffName           String?   @map("staff_name") @db.VarChar(120)
+  idempotencyKey      String    @unique @map("idempotency_key") @db.VarChar(128)
+  /// Optional: the SalesPlay receipt this was used on, for reconciling at close.
+  salesplayReceiptRef String?   @map("salesplay_receipt_ref") @db.VarChar(60)
+  undoneAt            DateTime? @map("undone_at")
+  undoneByStaff       String?   @map("undone_by_staff") @db.VarChar(32)
+  undoReason          String?   @map("undo_reason") @db.VarChar(200)
+  createdAt           DateTime  @default(now()) @map("created_at")
+
+  @@index([customerId, createdAt])
+  @@index([createdAt])
+  @@map("counter_redemptions")
 }
 
 model LoyaltyLedgerEntry {
@@ -928,6 +1102,10 @@ model AdminUser {
   role         AdminRoleCode @map("role")
   isActive     Boolean       @default(true) @map("is_active")
   lastLoginAt  DateTime?     @map("last_login_at")
+  /// When the password was last changed. Admin tokens issued before this are
+  /// rejected by AdminAuthGuard, so resetting a password actually ends the
+  /// old sessions instead of leaving them valid for the rest of the 7-day TTL.
+  passwordChangedAt DateTime? @map("password_changed_at")
   createdAt    DateTime      @default(now()) @map("created_at")
   updatedAt    DateTime      @updatedAt @map("updated_at")
 
@@ -1355,4 +1533,35 @@ model EmailCampaignRecipient {
   @@unique([campaignId, customerId])
   @@index([campaignId, status])
   @@map("email_campaign_recipients")
+}
+
+/// Member-app shop catalog product (cakes, slices, drinks, specials).
+/// The full storefront/admin document (`ShopCatalogProduct` in
+/// `shop-catalog.service.ts`) lives in `document`; the columns mirror the
+/// fields we query or update independently. `availableQty` is the single
+/// source of truth for kitchen stock and is only ever changed through atomic
+/// UPDATEs (kitchen set / paid-order decrement), never by re-saving the
+/// document.
+model ShopProduct {
+  /// Canonical product id (storefront slug), e.g. "strawberry-shortcake".
+  id                   String   @id @db.VarChar(160)
+  category             String   @db.VarChar(32)
+  name                 String
+  isActive             Boolean  @default(true) @map("is_active")
+  sortOrder            Int      @default(0) @map("sort_order")
+  soldOut              Boolean  @default(false) @map("sold_out")
+  /// Can be posted anywhere in the country. Set by the admin per product (not by
+  /// category); a cart with any product that is not shippable cannot be shipped.
+  shippable            Boolean  @default(false)
+  /// Kitchen-tracked count ready for sale; null = not stock-tracked.
+  availableQty         Int?     @map("available_qty")
+  salesplayProductCode String?  @map("salesplay_product_code") @db.VarChar(64)
+  document             Json
+  createdAt            DateTime @default(now()) @map("created_at")
+  updatedAt            DateTime @updatedAt @map("updated_at")
+
+  @@index([isActive, sortOrder])
+  @@index([category])
+  @@index([salesplayProductCode])
+  @@map("shop_products")
 }

@@ -9,8 +9,16 @@ import {
   VoucherRedemptionStatus,
   WalletTxnFlowType,
 } from '@prisma/client';
-import { randomBytes, randomUUID } from 'crypto';
+import { randomUUID } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
+import { LoyaltyService } from '../loyalty/loyalty.service';
+import { BirthdayGateService } from './birthday-gate.service';
+import {
+  assertBirthdayVoucherUsable,
+  isBirthdayCampaign,
+} from './birthday-voucher.rule';
+import { CampaignBuilderService } from './campaign-builder.service';
+import { memberRewardsCatalogWhere } from '../rewards/member-rewards-catalog.util';
 
 type VoucherValidationInput = {
   customerId: string;
@@ -29,7 +37,12 @@ type VoucherDiscountInput = {
 
 @Injectable()
 export class RewardsWorkflowService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly loyalty: LoyaltyService,
+    private readonly campaignBuilder: CampaignBuilderService,
+    private readonly birthdayGate: BirthdayGateService,
+  ) {}
 
   async getMemberWalletAndRewards(customerId: string) {
     const wallet = await this.ensureUserWalletBalance(customerId);
@@ -113,20 +126,65 @@ export class RewardsWorkflowService {
     });
   }
 
+  /**
+   * Spends real loyalty points (the same `LoyaltyWallet`/`LoyaltyLedgerEntry`
+   * every other points flow uses — admin adjustments, order-earn, referral
+   * rewards) to redeem a RewardCatalog entry immediately: deduct points,
+   * issue its linked campaign voucher if any, record a UserReward. Rewards
+   * are repeatable — redeeming "Free Drink" once doesn't block redeeming it
+   * again later once the member has re-earned the points.
+   *
+   * `idempotencyKey` only guards against a retried request double-charging
+   * (a short window, not a lifetime one) — there's no dedicated idempotency
+   * store for points the way `WalletTransaction.idempotencyKey` covers the
+   * stored-money wallet, so this is a pragmatic time-boxed check rather than
+   * an exact-key lookup.
+   */
   async redeemRewardByPoints(
     customerId: string,
     rewardCatalogId: string,
-    idempotencyKey: string,
+    _idempotencyKey: string,
   ) {
-    const existing = await this.prisma.userReward.findFirst({
+    // Rewards listed from the voucher-definition catalog share this endpoint:
+    // they have no reward-catalog row of their own.
+    const catalogRow = await this.prisma.rewardCatalog.findUnique({
+      where: { id: rewardCatalogId },
+      select: { id: true },
+    });
+    if (!catalogRow) {
+      return this.redeemDefinitionRewardByPoints(customerId, rewardCatalogId);
+    }
+
+    const recentDuplicate = await this.prisma.userReward.findFirst({
       where: {
         customerId,
         rewardCatalogId,
         status: 'REDEEMED',
+        createdAt: { gte: new Date(Date.now() - 30_000) },
       },
       orderBy: { createdAt: 'desc' },
     });
-    if (existing) return { idempotent: true as const, userReward: existing };
+    if (recentDuplicate) {
+      // A double tap: hand back the code they already got, charge nothing more.
+      const existing = recentDuplicate.voucherId
+        ? await this.prisma.voucher.findUnique({
+            where: { id: recentDuplicate.voucherId },
+            select: { id: true, code: true, name: true, expiresAt: true },
+          })
+        : null;
+      const reward = await this.prisma.rewardCatalog.findUnique({
+        where: { id: rewardCatalogId },
+        select: { pointsCost: true },
+      });
+      const wallet = await this.loyalty.getWalletSummary(customerId);
+      return {
+        idempotent: true as const,
+        userReward: recentDuplicate,
+        voucher: existing,
+        pointsSpent: reward?.pointsCost ?? 0,
+        pointsBalance: wallet.pointsBalance,
+      };
+    }
 
     return this.prisma.$transaction(async (tx) => {
       const reward = await tx.rewardCatalog.findUnique({
@@ -143,55 +201,56 @@ export class RewardsWorkflowService {
         throw new BadRequestException('Reward has ended.');
       }
 
-      const wallet = await this.ensureUserWalletBalance(customerId, tx);
-      if (wallet.pointsBalance < reward.pointsCost) {
-        throw new BadRequestException('Insufficient points.');
+      // The reward is a voucher: redeeming it must produce one, with its own
+      // code, otherwise the points would be spent for nothing.
+      if (!reward.voucherCampaignId) {
+        throw new BadRequestException(
+          'This reward cannot be redeemed for a code.',
+        );
       }
 
-      const pointsBefore = wallet.pointsBalance;
-      const pointsAfter = pointsBefore - reward.pointsCost;
-      await tx.rewardsPointsLedger.create({
-        data: {
-          customerId,
-          userWalletBalanceId: wallet.id,
-          pointsDelta: -reward.pointsCost,
-          pointsBefore,
-          pointsAfter,
-          referenceType: 'reward_redeem',
-          referenceId: reward.id,
-          reason: `redeem_${reward.code}`,
-        },
-      });
-      await tx.userWalletBalance.update({
-        where: { id: wallet.id },
-        data: { pointsBalance: pointsAfter },
-      });
+      const summary = await this.loyalty.getWalletSummary(customerId);
+      if (summary.pointsBalance < reward.pointsCost) {
+        throw new BadRequestException(
+          'Not enough points to redeem this reward.',
+        );
+      }
 
-      let voucherId: string | null = null;
-      if (reward.voucherCampaignId) {
-        const campaign = await tx.voucherCampaign.findUnique({
-          where: { id: reward.voucherCampaignId },
-        });
-        const prefix = campaign?.codePrefix ?? 'RV';
-        const shortId = randomBytes(3).toString('hex').toUpperCase().slice(0, 5);
-        const generatedCode = `${prefix}-${shortId}`;
-        const expiresAt = campaign?.voucherValidDays
-          ? new Date(Date.now() + campaign.voucherValidDays * 86_400_000)
-          : null;
-        const voucher = await tx.voucher.create({
-          data: {
+      let balanceAfter: number;
+      try {
+        ({ balanceAfter } = await this.loyalty.appendLedgerEntry(
+          {
             customerId,
-            voucherCampaignId: reward.voucherCampaignId,
-            code: generatedCode,
-            name: reward.name,
-            status: VoucherLifecycleStatus.ACTIVE,
-            expiresAt,
-            usageLimitPerUser: campaign?.usageLimitPerUser ?? null,
-            visibleInWallet: true,
+            deltaPoints: -reward.pointsCost,
+            reason: `redeem_${reward.code}`,
+            referenceType: 'reward_redeem',
+            referenceId: reward.id,
           },
-        });
-        voucherId = voucher.id;
+          tx,
+        ));
+      } catch (err) {
+        // Someone else spent the points between the check and now.
+        if (
+          err instanceof BadRequestException &&
+          (err.getResponse() as { code?: string })?.code ===
+            'LOYALTY_INSUFFICIENT_POINTS'
+        ) {
+          throw new BadRequestException(
+            'Not enough points to redeem this reward.',
+          );
+        }
+        throw err;
       }
+
+      // A fresh, unique code for this redemption (never the reward's own code).
+      const voucher = await this.campaignBuilder.issueVoucherToCustomer(
+        customerId,
+        reward.voucherCampaignId,
+        null,
+        `reward_redeem:${reward.code}`,
+        tx,
+      );
+      const voucherId = voucher.id;
 
       const userReward = await tx.userReward.create({
         data: {
@@ -203,21 +262,124 @@ export class RewardsWorkflowService {
         },
       });
 
-      await tx.walletTransaction.create({
+      return {
+        idempotent: false as const,
+        userReward,
+        voucher: {
+          id: voucher.id,
+          code: voucher.code,
+          name: voucher.name,
+          expiresAt: voucher.expiresAt,
+        },
+        pointsSpent: reward.pointsCost,
+        pointsBalance: balanceAfter,
+      };
+    });
+  }
+
+  /**
+   * Redeem a voucher-definition reward (e.g. "RM5 Cash Voucher") with points:
+   * spend the points and put a voucher in the member's wallet, whose code they
+   * paste at checkout. Same response shape as a reward-catalog redemption.
+   */
+  private async redeemDefinitionRewardByPoints(
+    customerId: string,
+    definitionId: string,
+  ) {
+    const def = await this.prisma.voucherDefinition.findFirst({
+      where: { id: definitionId, ...memberRewardsCatalogWhere() },
+    });
+    if (!def || !def.pointsCost || def.pointsCost <= 0) {
+      throw new NotFoundException('Reward not found.');
+    }
+    const pointsCost = def.pointsCost;
+    const asVoucher = (cv: { id: string; expiresAt: Date | null }) => ({
+      id: cv.id,
+      code: def.code,
+      name: def.title,
+      expiresAt: cv.expiresAt,
+    });
+
+    // A double tap: hand back the voucher they already got, charge nothing more.
+    const recentDuplicate = await this.prisma.customerVoucher.findFirst({
+      where: {
+        customerId,
+        definitionId: def.id,
+        referenceType: 'points_redeem',
+        issuedAt: { gte: new Date(Date.now() - 30_000) },
+      },
+      orderBy: { issuedAt: 'desc' },
+    });
+    if (recentDuplicate) {
+      const wallet = await this.loyalty.getWalletSummary(customerId);
+      return {
+        idempotent: true as const,
+        userReward: null,
+        voucher: asVoucher(recentDuplicate),
+        pointsSpent: pointsCost,
+        pointsBalance: wallet.pointsBalance,
+      };
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      if (def.maxTotalIssued != null) {
+        const issued = await tx.customerVoucher.count({
+          where: { definitionId: def.id },
+        });
+        if (issued >= def.maxTotalIssued) {
+          throw new BadRequestException('This reward is fully redeemed.');
+        }
+      }
+
+      const summary = await this.loyalty.getWalletSummary(customerId);
+      if (summary.pointsBalance < pointsCost) {
+        throw new BadRequestException(
+          'Not enough points to redeem this reward.',
+        );
+      }
+
+      let balanceAfter: number;
+      try {
+        ({ balanceAfter } = await this.loyalty.appendLedgerEntry(
+          {
+            customerId,
+            deltaPoints: -pointsCost,
+            reason: `redeem_${def.code}`,
+            referenceType: 'reward_redeem',
+            referenceId: def.id,
+          },
+          tx,
+        ));
+      } catch (err) {
+        // Someone else spent the points between the check and now.
+        if (
+          err instanceof BadRequestException &&
+          (err.getResponse() as { code?: string })?.code ===
+            'LOYALTY_INSUFFICIENT_POINTS'
+        ) {
+          throw new BadRequestException(
+            'Not enough points to redeem this reward.',
+          );
+        }
+        throw err;
+      }
+
+      const cv = await tx.customerVoucher.create({
         data: {
           customerId,
-          userWalletBalanceId: wallet.id,
-          type: WalletTxnFlowType.MANUAL_ADJUSTMENT,
-          amount: 0,
-          balanceBefore: wallet.walletBalance,
-          balanceAfter: wallet.walletBalance,
-          referenceType: 'reward_redeem',
-          referenceId: userReward.id,
-          idempotencyKey,
-          metadata: { pointsSpent: reward.pointsCost, rewardCode: reward.code },
+          definitionId: def.id,
+          status: 'ISSUED',
+          referenceType: 'points_redeem',
         },
       });
-      return { idempotent: false as const, userReward };
+
+      return {
+        idempotent: false as const,
+        userReward: null,
+        voucher: asVoucher(cv),
+        pointsSpent: pointsCost,
+        pointsBalance: balanceAfter,
+      };
     });
   }
 
@@ -250,6 +412,23 @@ export class RewardsWorkflowService {
             `This voucher can be used from ${validFrom.toISOString().slice(0, 10)}.`,
           );
         }
+      }
+      // A birthday voucher is only for the stretch around the member's own
+      // birthday. Judged on their birthday today, so one issued early — or to
+      // everyone — still cannot be spent outside that window.
+      if (isBirthdayCampaign(voucher.voucherCampaign)) {
+        const member = await tx.customer.findUnique({
+          where: { id: input.customerId },
+          select: { birthday: true, createdAt: true },
+        });
+        assertBirthdayVoucherUsable(
+          voucher.voucherCampaign,
+          {
+            birthday: member?.birthday ?? null,
+            memberSince: member?.createdAt ?? null,
+          },
+          await this.birthdayGate.getSettings(),
+        );
       }
       if (
         voucher.status === VoucherLifecycleStatus.LOCKED &&

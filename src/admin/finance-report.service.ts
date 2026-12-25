@@ -14,6 +14,7 @@ import {
   UnifiedTransactionRow,
   UnifiedTransactionsResult,
 } from './finance-report.types';
+import { NON_REVENUE_ORDER_STATUSES } from '../orders/order-status';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -22,7 +23,7 @@ const UUID_RE =
  * Online-shop revenue: any customer_order that is not still awaiting payment or
  * cancelled — matches getCakeSalesAnalytics so figures agree across views.
  */
-const ONLINE_PAID = Prisma.sql`o.status NOT IN ('pending_payment', 'cancelled')`;
+const ONLINE_PAID = Prisma.sql`o.status NOT IN (${Prisma.join(NON_REVENUE_ORDER_STATUSES)})`;
 /** Bento revenue: a successful bento subscription payment. */
 const BENTO_PAID = Prisma.sql`pi.purpose = 'bento_subscription' AND pi.status = 'SUCCEEDED'`;
 /**
@@ -422,7 +423,7 @@ export class FinanceReportService {
 
     return [
       ...tag(online, 'online_shop'),
-      ...this.unifyPosProductRows(tag(pos, 'pos')),
+      ...(await this.unifyPosProductRows(tag(pos, 'pos'))),
       ...tag(bento, 'bento'),
     ]
       .sort((a, b) => b.revenueCents - a.revenueCents)
@@ -437,10 +438,10 @@ export class FinanceReportService {
    * shares one identity — and rows collapsing onto the same product (e.g.
    * per-size POS codes) are re-aggregated. Unmapped codes pass through as-is.
    */
-  private unifyPosProductRows(
+  private async unifyPosProductRows(
     rows: FinanceOverviewResult['topProducts'],
-  ): FinanceOverviewResult['topProducts'] {
-    const index = this.shopCatalog.salesplayCodeIndex();
+  ): Promise<FinanceOverviewResult['topProducts']> {
+    const index = await this.shopCatalog.salesplayCodeIndex();
     if (index.size === 0) return rows;
 
     const byProduct = new Map<string, FinanceOverviewResult['topProducts'][number]>();

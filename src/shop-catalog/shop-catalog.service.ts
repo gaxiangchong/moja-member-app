@@ -1,29 +1,54 @@
 import {
   BadRequestException,
   Injectable,
+  Logger,
   NotFoundException,
+  OnModuleInit,
 } from '@nestjs/common';
+import { Prisma, ShopProduct as ShopProductRow } from '@prisma/client';
 import {
   existsSync,
   mkdirSync,
   readFileSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { extname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { parse as parseCsv } from 'csv-parse/sync';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   applySyncToMemberCatalog,
   buildSyncPreview,
   sitesCatalogToLayout,
 } from './sites-catalog-sync.util';
+import {
+  applySalesplaySyncPlan,
+  buildSalesplaySyncPlan,
+  toSalesplayCsvRows,
+  findSalesplayCodeConflict,
+  slugifyId,
+} from './salesplay-catalog-sync';
+import type {
+  SalesplayCsvParseResult,
+  SalesplaySyncOptions,
+  SalesplaySyncPlan,
+} from './salesplay-catalog-sync';
 import type {
   ShopCatalogSyncMode,
   ShopCatalogSyncPreview,
   SitesCatalog,
 } from './sites-catalog.types';
+import { dataDir } from '../config/data-dir';
+import { OPEN_ORDER_STATUSES } from '../orders/order-status';
+import { isShopFilter, resolveShopFilter, type ShopFilter } from './shop-filter';
+import {
+  canonicalVariantLabel,
+  dedupeVariantLabels,
+  duplicateVariantLabelMessage,
+  findDuplicateVariantLabel,
+  tidyVariantLabel,
+} from './variant-label';
 
 export type ShopCatalogProductImage = {
   src: string;
@@ -41,9 +66,14 @@ export type ShopCatalogProductVariant = {
 export type ShopCatalogProduct = {
   /** Canonical product id (same as storefront slug). */
   id: string;
-  category: 'whole_cakes' | 'cake_slices' | 'drinks' | 'specials';
+  category: 'whole_cakes' | 'cake_slices' | 'drinks' | 'specials' | 'cookies';
   /** Display category for the public shop site, e.g. "Premium Cake". */
   categoryLabel?: string;
+  /**
+   * Member-app shop filter chip (Cheesecake / Cream Cake / Cookies / Drinks),
+   * set by an admin. Unset → guessed by `resolveShopFilter`.
+   */
+  shopFilter?: ShopFilter;
   name: string;
   shortDescription: string;
   description: string;
@@ -61,6 +91,21 @@ export type ShopCatalogProduct = {
   variants?: ShopCatalogProductVariant[];
   badge?: string;
   soldOut?: boolean;
+  /**
+   * Can be posted anywhere in the country (cookies and the like). Chosen by the
+   * admin per product, whatever its category. Stored in the `shop_products`
+   * `shippable` column, not in `document`, so a catalog sync cannot reset it.
+   */
+  shippable?: boolean;
+  /**
+   * Kitchen-tracked count of this cake currently ready for sale. `undefined`
+   * means this product isn't stock-tracked (unaffected by kitchen updates).
+   * Set via the kitchen staff screen (ops/kitchen), decremented automatically
+   * as orders are paid. Stored in the `shop_products.available_qty` column
+   * (never inside `document`) so it can only change through atomic updates.
+   * See `isProductSoldOut`.
+   */
+  availableQty?: number;
   isActive: boolean;
   sortOrder: number;
   /**
@@ -107,12 +152,12 @@ export type ShopCatalogLayout = {
 
 export type ShopCatalogProductInput = Omit<
   Partial<ShopCatalogProduct>,
-  'variants'
+  'variants' | 'shopFilter'
 > & {
   variants?: Partial<ShopCatalogProductVariant>[];
+  /** null / '' clears an admin choice back to the automatic guess. */
+  shopFilter?: ShopFilter | '' | null;
 };
-
-const DEFAULT_PRODUCTS: ShopCatalogProduct[] = [];
 
 export type HomePopularConfig = {
   productIds: string[];
@@ -129,7 +174,16 @@ const DEFAULT_LAYOUT: ShopCatalogLayout = {
   shopSections: [],
 };
 
-const POPULAR_HARD_MAX = 5;
+/** app_settings keys for the non-product catalog config. */
+const SETTING_LAYOUT = 'shop_catalog.layout';
+const SETTING_POPULAR = 'shop_catalog.popular';
+/** Uploaded moja-sites `products.catalog.json` (sync source), with an `uploadedAt`. */
+const SETTING_SITES_SOURCE = 'shop_catalog.sites_source';
+/** Uploaded SalesPlay "Product list" CSV export, with an `uploadedAt`. */
+const SETTING_SALESPLAY_SOURCE = 'shop_catalog.salesplay_source';
+
+/** Safety ceiling, not a product decision — admin picks the actual max shown (see `maxLimit`). */
+const POPULAR_HARD_MAX = 100;
 
 const PRODUCT_IMAGE_PUBLIC_PREFIX = '/uploads/products/';
 const PRODUCT_IMAGE_ALLOWED_MIME: Record<string, string> = {
@@ -219,6 +273,18 @@ function clampScale(v: unknown): number | undefined {
   return Math.max(0.5, Math.min(3, Math.round(n * 100) / 100));
 }
 
+function clampQty(v: unknown): number | undefined {
+  if (v == null || v === '') return undefined;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return undefined;
+  return Math.max(0, Math.round(n));
+}
+
+/** Effective sold-out state: the manual admin toggle OR a kitchen-tracked count at zero. */
+export function isProductSoldOut(p: ShopCatalogProduct): boolean {
+  return p.soldOut === true || (p.availableQty != null && p.availableQty <= 0);
+}
+
 function normalizeSalesplayCode(v: unknown): string | undefined {
   if (v == null) return undefined;
   const s = String(v).trim();
@@ -245,75 +311,167 @@ function detectChangedFields(
   if (!before) return [];
   const changed: string[] = [];
   for (const field of COMPARABLE_FIELDS) {
-    const a = JSON.stringify((before as Record<string, unknown>)[field] ?? null);
+    const a = JSON.stringify(
+      (before as Record<string, unknown>)[field] ?? null,
+    );
     const b = JSON.stringify((after as Record<string, unknown>)[field] ?? null);
     if (a !== b) changed.push(field);
   }
   return changed;
 }
 
+/** Drops `undefined` members so the stored JSON document stays compact. */
+function toJsonDocument(value: unknown): Prisma.InputJsonValue {
+  return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
+}
+
+/** DB row → the product shape the storefront/admin consume. */
+function rowToProduct(row: ShopProductRow): ShopCatalogProduct {
+  const doc = (row.document ?? {}) as Partial<ShopCatalogProduct>;
+  return {
+    ...(doc as ShopCatalogProduct),
+    id: row.id,
+    category: row.category as ShopCatalogProduct['category'],
+    name: row.name,
+    isActive: row.isActive,
+    sortOrder: row.sortOrder,
+    soldOut: row.soldOut ? true : doc.soldOut,
+    shippable: row.shippable,
+    salesplayProductCode: row.salesplayProductCode ?? undefined,
+    availableQty: row.availableQty ?? undefined,
+  };
+}
+
+/**
+ * Product → row columns. `availableQty` is deliberately NOT part of the
+ * document and is only written when `includeStock` is set (admin explicitly
+ * provided it, seed import) so a concurrent kitchen update is never clobbered
+ * by an unrelated product edit.
+ */
+function productToRow(
+  p: ShopCatalogProduct,
+  opts: { includeStock: boolean },
+): Prisma.ShopProductUncheckedCreateInput {
+  const { availableQty, shippable, ...document } = p;
+  const row: Prisma.ShopProductUncheckedCreateInput = {
+    id: p.id,
+    category: p.category,
+    name: p.name,
+    isActive: p.isActive !== false,
+    sortOrder: Number.isFinite(p.sortOrder) ? p.sortOrder : 0,
+    soldOut: p.soldOut === true,
+    salesplayProductCode: p.salesplayProductCode?.trim() || null,
+    document: toJsonDocument(document),
+  };
+  // Left alone when unset, so a sync that rebuilds a product cannot switch it off.
+  if (shippable !== undefined) row.shippable = shippable === true;
+  if (opts.includeStock) row.availableQty = availableQty ?? null;
+  return row;
+}
+
 @Injectable()
-export class ShopCatalogService {
+export class ShopCatalogService implements OnModuleInit {
+  private readonly logger = new Logger(ShopCatalogService.name);
+
   constructor(private readonly prisma: PrismaService) {}
 
-  private filePath(): string {
-    return resolve(process.cwd(), 'data', 'shop-catalog.products.json');
-  }
-
-  private layoutFilePath(): string {
-    return resolve(process.cwd(), 'data', 'shop-catalog.layout.json');
-  }
-
-  private popularFilePath(): string {
-    return resolve(process.cwd(), 'data', 'home-popular.json');
-  }
-
-  private seedFilePath(): string {
-    return resolve(process.cwd(), 'config', 'shop-catalog.products.json');
-  }
-
-  private layoutSeedFilePath(): string {
-    return resolve(process.cwd(), 'config', 'shop-catalog.layout.json');
-  }
-
-  private popularSeedFilePath(): string {
-    return resolve(process.cwd(), 'config', 'home-popular.json');
-  }
-
-  private ensureFile(): void {
-    const p = this.filePath();
-    if (existsSync(p)) return;
-    mkdirSync(resolve(process.cwd(), 'data'), { recursive: true });
-    if (existsSync(this.seedFilePath())) {
-      writeFileSync(p, readFileSync(this.seedFilePath(), 'utf-8'), 'utf-8');
-      return;
-    }
-    writeFileSync(p, JSON.stringify(DEFAULT_PRODUCTS, null, 2), 'utf-8');
-  }
-
-  private ensurePopularFile(): void {
-    const p = this.popularFilePath();
-    if (existsSync(p)) return;
-    mkdirSync(resolve(process.cwd(), 'data'), { recursive: true });
-    if (existsSync(this.popularSeedFilePath())) {
-      writeFileSync(
-        p,
-        readFileSync(this.popularSeedFilePath(), 'utf-8'),
-        'utf-8',
+  async onModuleInit(): Promise<void> {
+    try {
+      await this.seedFromFilesIfEmpty();
+    } catch (err) {
+      // A seed failure must not stop the API from booting — the catalog can be
+      // re-imported from the admin (sync from moja-sites) at any time.
+      this.logger.error(
+        `Shop catalog seed failed: ${err instanceof Error ? err.message : String(err)}`,
       );
-      return;
     }
-    writeFileSync(p, JSON.stringify(DEFAULT_POPULAR, null, 2), 'utf-8');
   }
 
-  /** Fix imageUrl drift from moja-sites sync (spaces, wrong case, old filenames). */
-  private repairCanonicalProductImages(
+  // ---------------------------------------------------------------------
+  // One-time import of the legacy JSON files (data/ then config/) into Postgres
+  // ---------------------------------------------------------------------
+
+  private legacyFileCandidates(name: string): string[] {
+    return [
+      dataDir(name),
+      resolve(process.cwd(), 'config', name),
+    ];
+  }
+
+  private readLegacyJson(
+    name: string,
+  ): { path: string; value: unknown } | null {
+    for (const p of this.legacyFileCandidates(name)) {
+      if (!existsSync(p)) continue;
+      try {
+        return { path: p, value: JSON.parse(readFileSync(p, 'utf-8')) };
+      } catch (err) {
+        this.logger.warn(
+          `Ignoring unreadable ${p}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    return null;
+  }
+
+  private async seedFromFilesIfEmpty(): Promise<void> {
+    const count = await this.prisma.shopProduct.count();
+    if (count === 0) {
+      const legacy = this.readLegacyJson('shop-catalog.products.json');
+      if (legacy && Array.isArray(legacy.value) && legacy.value.length > 0) {
+        const products = (legacy.value as ShopCatalogProductInput[]).map(
+          (raw) => this.normalizeProduct(raw),
+        );
+        await this.prisma.shopProduct.createMany({
+          data: products.map((p) => productToRow(p, { includeStock: true })),
+          skipDuplicates: true,
+        });
+        this.logger.log(
+          `Seeded ${products.length} shop products from ${legacy.path}`,
+        );
+      }
+    }
+
+    const layoutRow = await this.prisma.appSetting.findUnique({
+      where: { key: SETTING_LAYOUT },
+    });
+    if (!layoutRow) {
+      const legacy = this.readLegacyJson('shop-catalog.layout.json');
+      if (legacy && legacy.value && typeof legacy.value === 'object') {
+        await this.setLayout(legacy.value as Partial<ShopCatalogLayout>);
+        this.logger.log(`Seeded shop layout from ${legacy.path}`);
+      }
+    }
+
+    const popularRow = await this.prisma.appSetting.findUnique({
+      where: { key: SETTING_POPULAR },
+    });
+    if (!popularRow) {
+      const legacy = this.readLegacyJson('home-popular.json');
+      if (legacy && legacy.value && typeof legacy.value === 'object') {
+        await this.setPopularConfig(legacy.value as Partial<HomePopularConfig>);
+        this.logger.log(`Seeded home popular config from ${legacy.path}`);
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Product storage
+  // ---------------------------------------------------------------------
+
+  /**
+   * Fix imageUrl drift from moja-sites sync (spaces, wrong case, old filenames).
+   * Skipped once an admin has uploaded/cleared the image (imageUrl lock), so
+   * admin replacements are not reverted to the canonical file.
+   */
+  private async repairCanonicalProductImages(
     items: ShopCatalogProduct[],
-  ): ShopCatalogProduct[] {
-    let changed = false;
+  ): Promise<ShopCatalogProduct[]> {
+    const repaired: ShopCatalogProduct[] = [];
     const out = items.map((p) => {
       const canonical = CANONICAL_PRODUCT_IMAGE_URL[p.id];
       if (!canonical) return p;
+      if (p.syncOverrides?.includes('imageUrl')) return p;
       const cur = (p.imageUrl ?? '').trim();
       const needsFix =
         !cur ||
@@ -322,87 +480,113 @@ export class ShopCatalogService {
         /Jasmine_blanc/i.test(cur) ||
         /jasmine blanc/i.test(cur);
       if (!needsFix) return p;
-      changed = true;
       const images =
         Array.isArray(p.images) && p.images.length > 0
           ? p.images.map((img, i) =>
               i === 0 ? { ...img, src: canonical } : img,
             )
           : [{ src: canonical, alt: p.name }];
-      return { ...p, imageUrl: canonical, images };
+      const next = { ...p, imageUrl: canonical, images };
+      repaired.push(next);
+      return next;
     });
-    if (changed) this.writeAll(out);
+    for (const p of repaired) await this.saveProduct(p);
     return out;
   }
 
-  private readAll(): ShopCatalogProduct[] {
-    this.ensureFile();
-    try {
-      const raw = readFileSync(this.filePath(), 'utf-8');
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return [...DEFAULT_PRODUCTS];
-      return this.repairCanonicalProductImages(parsed as ShopCatalogProduct[]);
-    } catch {
-      return [...DEFAULT_PRODUCTS];
-    }
+  private async loadAll(): Promise<ShopCatalogProduct[]> {
+    const rows = await this.prisma.shopProduct.findMany({
+      orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+    });
+    return this.repairCanonicalProductImages(rows.map(rowToProduct));
   }
 
-  private writeAll(items: ShopCatalogProduct[]): void {
-    mkdirSync(resolve(process.cwd(), 'data'), { recursive: true });
-    writeFileSync(this.filePath(), JSON.stringify(items, null, 2), 'utf-8');
+  private async loadOne(id: string): Promise<ShopCatalogProduct | null> {
+    const row = await this.prisma.shopProduct.findUnique({ where: { id } });
+    return row ? rowToProduct(row) : null;
   }
 
-  private ensureLayoutFile(): void {
-    const p = this.layoutFilePath();
-    if (existsSync(p)) return;
-    mkdirSync(resolve(process.cwd(), 'data'), { recursive: true });
-    if (existsSync(this.layoutSeedFilePath())) {
-      writeFileSync(
-        p,
-        readFileSync(this.layoutSeedFilePath(), 'utf-8'),
-        'utf-8',
-      );
-      return;
-    }
-    writeFileSync(p, JSON.stringify(DEFAULT_LAYOUT, null, 2), 'utf-8');
+  private async requireOne(id: string): Promise<ShopCatalogProduct> {
+    const p = await this.loadOne(id);
+    if (!p) throw new NotFoundException('Shop catalog product not found');
+    return p;
   }
 
-  private readLayout(): ShopCatalogLayout {
-    this.ensureLayoutFile();
-    try {
-      const raw = readFileSync(this.layoutFilePath(), 'utf-8');
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_LAYOUT };
-      const homeFeaturedProductIds = Array.isArray(
-        parsed.homeFeaturedProductIds,
-      )
-        ? parsed.homeFeaturedProductIds
-            .map((x: unknown) => String(x ?? '').trim())
-            .filter(Boolean)
-        : [];
-      const shopSections = Array.isArray(parsed.shopSections)
-        ? parsed.shopSections
-            .map((s: ShopCatalogSection) => ({
-              id: String(s.id ?? '').trim(),
-              title: String(s.title ?? '').trim(),
-              description: String(s.description ?? '').trim(),
-              productIds: Array.isArray(s.productIds)
-                ? s.productIds
-                    .map((x: unknown) => String(x ?? '').trim())
-                    .filter(Boolean)
-                : [],
-            }))
-            .filter((s: ShopCatalogSection) => s.id && s.title)
-        : [];
-      return { homeFeaturedProductIds, shopSections };
-    } catch {
-      return { ...DEFAULT_LAYOUT };
-    }
+  /** Upsert one product's document/columns. Stock is left untouched unless `includeStock`. */
+  private async saveProduct(
+    p: ShopCatalogProduct,
+    opts: { includeStock?: boolean } = {},
+  ): Promise<ShopCatalogProduct> {
+    const includeStock = Boolean(opts.includeStock);
+    const data = productToRow(p, { includeStock });
+    const { id, ...rest } = data;
+    const row = await this.prisma.shopProduct.upsert({
+      where: { id },
+      create: data,
+      update: rest,
+    });
+    return rowToProduct(row);
   }
 
-  getPublicLayout(): ShopCatalogLayout {
-    const layout = this.readLayout();
-    const activeIds = new Set(this.listPublicProducts().map((p) => p.id));
+  /**
+   * Replace the whole catalog with `items` (used by sync from moja-sites):
+   * upserts every product and deletes the ones no longer present, in one
+   * transaction. Stock columns are preserved for existing rows.
+   */
+  private async saveAll(items: ShopCatalogProduct[]): Promise<void> {
+    const keepIds = items.map((p) => p.id);
+    await this.prisma.$transaction(async (tx) => {
+      for (const p of items) {
+        const data = productToRow(p, { includeStock: false });
+        const { id, ...rest } = data;
+        await tx.shopProduct.upsert({
+          where: { id },
+          create: data,
+          update: rest,
+        });
+      }
+      await tx.shopProduct.deleteMany({ where: { id: { notIn: keepIds } } });
+    });
+  }
+
+  // ---------------------------------------------------------------------
+  // Layout (home featured + shop sections) — app_settings
+  // ---------------------------------------------------------------------
+
+  private async readLayout(): Promise<ShopCatalogLayout> {
+    const row = await this.prisma.appSetting.findUnique({
+      where: { key: SETTING_LAYOUT },
+    });
+    const parsed = row?.value as Partial<ShopCatalogLayout> | null | undefined;
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_LAYOUT };
+    const homeFeaturedProductIds = Array.isArray(parsed.homeFeaturedProductIds)
+      ? parsed.homeFeaturedProductIds
+          .map((x: unknown) => String(x ?? '').trim())
+          .filter(Boolean)
+      : [];
+    const shopSections = Array.isArray(parsed.shopSections)
+      ? parsed.shopSections
+          .map((s: ShopCatalogSection) => ({
+            id: String(s.id ?? '').trim(),
+            title: String(s.title ?? '').trim(),
+            description: String(s.description ?? '').trim(),
+            productIds: Array.isArray(s.productIds)
+              ? s.productIds
+                  .map((x: unknown) => String(x ?? '').trim())
+                  .filter(Boolean)
+              : [],
+          }))
+          .filter((s: ShopCatalogSection) => s.id && s.title)
+      : [];
+    return { homeFeaturedProductIds, shopSections };
+  }
+
+  async getPublicLayout(): Promise<ShopCatalogLayout> {
+    const [layout, products] = await Promise.all([
+      this.readLayout(),
+      this.listPublicProducts(),
+    ]);
+    const activeIds = new Set(products.map((p) => p.id));
     return {
       homeFeaturedProductIds: layout.homeFeaturedProductIds.filter((id) =>
         activeIds.has(id),
@@ -414,10 +598,10 @@ export class ShopCatalogService {
     };
   }
 
-  listHomeFeaturedProducts(): ShopCatalogProduct[] {
-    const ids = this.readLayout().homeFeaturedProductIds;
+  async listHomeFeaturedProducts(): Promise<ShopCatalogProduct[]> {
+    const ids = (await this.readLayout()).homeFeaturedProductIds;
     if (ids.length === 0) return this.listPopularProducts();
-    const byId = new Map(this.readAll().map((p) => [p.id, p]));
+    const byId = new Map((await this.loadAll()).map((p) => [p.id, p]));
     const out: ShopCatalogProduct[] = [];
     for (const id of ids) {
       const p = byId.get(id);
@@ -426,13 +610,15 @@ export class ShopCatalogService {
     return out;
   }
 
-  getAdminLayout(): ShopCatalogLayout {
+  getAdminLayout(): Promise<ShopCatalogLayout> {
     return this.readLayout();
   }
 
-  setLayout(input: Partial<ShopCatalogLayout>): ShopCatalogLayout {
-    const cur = this.readLayout();
-    const validIds = new Set(this.readAll().map((p) => p.id));
+  async setLayout(
+    input: Partial<ShopCatalogLayout>,
+  ): Promise<ShopCatalogLayout> {
+    const cur = await this.readLayout();
+    const validIds = new Set((await this.loadAll()).map((p) => p.id));
 
     const dedupe = (ids: string[]) => {
       const out: string[] = [];
@@ -471,14 +657,17 @@ export class ShopCatalogService {
     }
 
     const next: ShopCatalogLayout = { homeFeaturedProductIds, shopSections };
-    mkdirSync(resolve(process.cwd(), 'data'), { recursive: true });
-    writeFileSync(
-      this.layoutFilePath(),
-      JSON.stringify(next, null, 2),
-      'utf-8',
-    );
+    await this.prisma.appSetting.upsert({
+      where: { key: SETTING_LAYOUT },
+      create: { key: SETTING_LAYOUT, value: toJsonDocument(next) },
+      update: { value: toJsonDocument(next) },
+    });
     return next;
   }
+
+  // ---------------------------------------------------------------------
+  // Product normalisation + CRUD
+  // ---------------------------------------------------------------------
 
   private slugifyVariantLabel(label: string): string {
     return label
@@ -500,9 +689,25 @@ export class ShopCatalogService {
   ): ShopCatalogProductVariant[] {
     const out: ShopCatalogProductVariant[] = [];
     const usedIds = new Set<string>();
+    /** canonical size → the label already kept for it. */
+    const seenLabels = new Map<string, string>();
     for (const v of raw) {
-      const label = String(v?.label ?? '').trim();
+      const label = tidyVariantLabel(v?.label);
       if (!label) continue;
+      // Same size twice: keep the first and drop the rest. The interactive
+      // admin paths refuse this outright (`assertVariantLabelsUnique`); here it
+      // is the last line of defence for an import or a row written before that
+      // check existed, because a repeated label would draw a second kitchen
+      // column over the one stock count both of them key to.
+      const canonical = canonicalVariantLabel(label);
+      const alreadyKept = seenLabels.get(canonical);
+      if (alreadyKept !== undefined) {
+        this.logger.warn(
+          `Product ${productId}: dropped duplicate size "${label}" (already have "${alreadyKept}").`,
+        );
+        continue;
+      }
+      seenLabels.set(canonical, label);
       const priceCents = Number.isFinite(Number(v?.priceCents))
         ? Math.max(0, Math.round(Number(v?.priceCents)))
         : 0;
@@ -528,6 +733,24 @@ export class ShopCatalogService {
     return out;
   }
 
+  /**
+   * Refuses a product whose sizes repeat, before `normalizeVariants` quietly
+   * drops the extra. Only the interactive admin paths call this: an import must
+   * not abort a whole run over one bad row, so there the duplicate is dropped
+   * and logged instead.
+   */
+  private assertVariantLabelsUnique(
+    raw: Partial<ShopCatalogProductVariant>[] | undefined,
+  ): void {
+    if (raw == null) return;
+    const clash = findDuplicateVariantLabel(raw.map((v) => v?.label));
+    if (clash) {
+      throw new BadRequestException(
+        duplicateVariantLabelMessage(clash[0], clash[1]),
+      );
+    }
+  }
+
   private normalizeProduct(
     raw: ShopCatalogProductInput,
     cur?: ShopCatalogProduct,
@@ -548,6 +771,13 @@ export class ShopCatalogService {
         raw.categoryLabel != null
           ? String(raw.categoryLabel).trim()
           : base.categoryLabel,
+      // null / '' clears it back to the automatic guess.
+      shopFilter:
+        raw.shopFilter !== undefined
+          ? isShopFilter(raw.shopFilter)
+            ? raw.shopFilter
+            : undefined
+          : base.shopFilter,
       name:
         raw.name != null
           ? String(raw.name).trim()
@@ -586,6 +816,12 @@ export class ShopCatalogService {
       variants,
       badge: raw.badge != null ? String(raw.badge).trim() : base.badge,
       soldOut: raw.soldOut != null ? Boolean(raw.soldOut) : base.soldOut,
+      shippable:
+        raw.shippable != null ? Boolean(raw.shippable) : base.shippable,
+      availableQty:
+        raw.availableQty !== undefined
+          ? clampQty(raw.availableQty)
+          : base.availableQty,
       isActive:
         raw.isActive != null ? Boolean(raw.isActive) : base.isActive !== false,
       sortOrder:
@@ -606,42 +842,159 @@ export class ShopCatalogService {
     };
   }
 
-  listPublicProducts(): ShopCatalogProduct[] {
-    return this.readAll()
+  /** Active products, each with the shop filter chip it shows under. */
+  async listPublicProducts(): Promise<
+    (Omit<ShopCatalogProduct, 'shopFilter'> & { shopFilter: ShopFilter | null })[]
+  > {
+    return (await this.loadAll())
       .filter((p) => p.isActive !== false)
-      .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+      .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
+      .map((p) => ({ ...p, shopFilter: resolveShopFilter(p) }));
   }
 
-  listAdminProducts(): ShopCatalogProduct[] {
-    return this.readAll().sort(
-      (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0),
-    );
+  /** `shopFilter` is the admin's own choice; `shopFilterResolved` what the shop uses. */
+  async listAdminProducts(): Promise<
+    (ShopCatalogProduct & { shopFilterResolved: ShopFilter | null })[]
+  > {
+    return (await this.loadAll())
+      .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
+      .map((p) => ({ ...p, shopFilterResolved: resolveShopFilter(p) }));
   }
 
-  createProduct(input: ShopCatalogProductInput): ShopCatalogProduct {
-    const all = this.readAll();
-    const next = this.normalizeProduct(input);
-    all.push(next);
-    this.writeAll(all);
-    return next;
+  /** One POS code, one product — see {@link findSalesplayCodeConflict}. */
+  private assertSalesplayCodesFree(
+    next: ShopCatalogProduct,
+    all: ShopCatalogProduct[],
+    before?: ShopCatalogProduct,
+  ): void {
+    const conflict = findSalesplayCodeConflict(next, all, before);
+    if (conflict) {
+      throw new BadRequestException({
+        code: 'SALESPLAY_CODE_IN_USE',
+        message: conflict,
+      });
+    }
   }
 
-  updateProduct(
+  async createProduct(
+    input: ShopCatalogProductInput,
+  ): Promise<ShopCatalogProduct> {
+    // No id given: use a readable slug of the name (like synced products),
+    // not a random UUID, and keep it unique.
+    const all = await this.loadAll();
+    let withId = input;
+    if (!input.id?.trim()) {
+      const taken = new Set(all.map((p) => p.id));
+      const base = slugifyId(String(input.name ?? ''));
+      let id = base;
+      for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
+      withId = { ...input, id };
+    }
+    this.assertVariantLabelsUnique(withId.variants);
+    const next = this.normalizeProduct(withId);
+    if (all.some((p) => p.id === next.id)) {
+      throw new BadRequestException(
+        `A product with id "${next.id}" already exists.`,
+      );
+    }
+    this.assertSalesplayCodesFree(next, all);
+    return this.saveProduct(next, { includeStock: true });
+  }
+
+  async updateProduct(
     id: string,
     input: ShopCatalogProductInput,
-  ): ShopCatalogProduct {
-    const all = this.readAll();
-    const idx = all.findIndex((p) => p.id === id);
-    if (idx < 0) throw new NotFoundException('Shop catalog product not found');
-    const before = all[idx];
+  ): Promise<ShopCatalogProduct> {
+    const before = await this.requireOne(id);
+    this.assertVariantLabelsUnique(input.variants);
     const next = this.normalizeProduct(input, before);
+    this.assertSalesplayCodesFree(next, await this.loadAll(), before);
     const changed = detectChangedFields(before, next);
     if (changed.length > 0) {
       next.syncOverrides = mergeSyncOverrides(before.syncOverrides, changed);
     }
-    all[idx] = next;
-    this.writeAll(all);
-    return next;
+    // Only touch the stock column when the admin explicitly sent a value —
+    // otherwise a product edit would overwrite a concurrent kitchen update.
+    return this.saveProduct(next, {
+      includeStock: input.availableQty !== undefined,
+    });
+  }
+
+  // ---------------------------------------------------------------------
+  // Kitchen stock tracking (cakes only)
+  // ---------------------------------------------------------------------
+
+  /** Cake products for the kitchen staff stock screen (ops/kitchen). */
+  async listKitchenStock(): Promise<
+    {
+      id: string;
+      name: string;
+      category: ShopCatalogProduct['category'];
+      availableQty: number | null;
+      soldOut: boolean;
+      /** Size labels ("6 inch", "8 inch", "Slice"); the kitchen counts each. */
+      variants: string[];
+    }[]
+  > {
+    const rows = await this.prisma.shopProduct.findMany({
+      where: { category: { in: ['whole_cakes', 'cake_slices'] } },
+      orderBy: { name: 'asc' },
+    });
+    return rows.map(rowToProduct).map((p) => ({
+      id: p.id,
+      name: p.name,
+      category: p.category,
+      availableQty: p.availableQty ?? null,
+      soldOut: isProductSoldOut(p),
+      // One label per size, whatever is stored: the grid turns each of these
+      // into a column (today) or a row (the week), and the stock behind them is
+      // keyed on the label, so a repeat would split one count across two.
+      variants: dedupeVariantLabels((p.variants ?? []).map((v) => v.label)),
+    }));
+  }
+
+  /** Kitchen staff set today's ready count for one cake. */
+  async setAvailableQty(id: string, qty: number): Promise<ShopCatalogProduct> {
+    const res = await this.prisma.shopProduct.updateMany({
+      where: { id },
+      data: { availableQty: clampQty(qty) ?? 0 },
+    });
+    if (res.count === 0) {
+      throw new NotFoundException('Shop catalog product not found');
+    }
+    return this.requireOne(id);
+  }
+
+  /** Currently available quantity for a stock-tracked product, or null if untracked/missing. */
+  async getAvailableQty(id: string): Promise<number | null> {
+    const row = await this.prisma.shopProduct.findUnique({
+      where: { id },
+      select: { availableQty: true },
+    });
+    return row?.availableQty ?? null;
+  }
+
+  /**
+   * Decrements kitchen-tracked stock for a paid order's lines, clamped at 0,
+   * as atomic per-row UPDATEs (safe under concurrent payments and kitchen
+   * edits). Products that aren't stock-tracked (`available_qty` NULL) are
+   * untouched. Pass the surrounding transaction client so the decrement
+   * commits together with the order status change.
+   */
+  async decrementStockForOrderLines(
+    lines: { productId: string; qty: number }[],
+    tx: Prisma.TransactionClient | PrismaService = this.prisma,
+  ): Promise<void> {
+    for (const line of lines) {
+      const qty = Math.max(0, Math.round(line.qty));
+      if (qty === 0) continue;
+      await tx.$executeRaw`
+        UPDATE shop_products
+        SET available_qty = GREATEST(0, available_qty - ${qty}),
+            updated_at = NOW()
+        WHERE id = ${line.productId} AND available_qty IS NOT NULL
+      `;
+    }
   }
 
   /**
@@ -649,65 +1002,64 @@ export class ShopCatalogService {
    * cleans up any locally-uploaded images, and drops dangling references from
    * the home/shop layout and the popular config.
    */
-  deleteProduct(id: string): { id: string; deleted: true } {
-    const all = this.readAll();
-    const idx = all.findIndex((p) => p.id === id);
-    if (idx < 0) throw new NotFoundException('Shop catalog product not found');
-    const [removed] = all.splice(idx, 1);
-    this.writeAll(all);
+  async deleteProduct(id: string): Promise<{ id: string; deleted: true }> {
+    const removed = await this.requireOne(id);
+    await this.prisma.shopProduct.delete({ where: { id } });
+    // `product_stock_days` has no foreign key, so its rows would otherwise
+    // outlive the product and be picked up by a product later reusing the slug.
+    await this.prisma.productStockDay.deleteMany({ where: { productId: id } });
 
-    if (removed?.imageUrl) this.tryRemoveLocalProductImage(removed.imageUrl);
-    if (Array.isArray(removed?.images)) {
+    if (removed.imageUrl) this.tryRemoveLocalProductImage(removed.imageUrl);
+    if (Array.isArray(removed.images)) {
       for (const img of removed.images) {
         this.tryRemoveLocalProductImage(img?.src);
       }
     }
 
     // Re-saving layout / popular prunes ids that no longer exist in the catalog.
-    this.setLayout(this.readLayout());
-    this.setPopularConfig(this.getPopularConfig());
+    await this.setLayout(await this.readLayout());
+    await this.setPopularConfig(await this.getPopularConfig());
 
     return { id, deleted: true };
   }
 
-  resetProductSyncOverrides(id: string): ShopCatalogProduct {
-    const all = this.readAll();
-    const idx = all.findIndex((p) => p.id === id);
-    if (idx < 0) throw new NotFoundException('Shop catalog product not found');
-    all[idx] = { ...all[idx], syncOverrides: undefined };
-    this.writeAll(all);
-    return all[idx];
+  async resetProductSyncOverrides(id: string): Promise<ShopCatalogProduct> {
+    const cur = await this.requireOne(id);
+    return this.saveProduct({ ...cur, syncOverrides: undefined });
   }
 
-  getPopularConfig(): HomePopularConfig {
-    this.ensurePopularFile();
-    try {
-      const raw = readFileSync(this.popularFilePath(), 'utf-8');
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_POPULAR };
-      const maxLimit = Math.max(
-        1,
-        Math.min(
-          POPULAR_HARD_MAX,
-          Number.isFinite(Number(parsed.maxLimit))
-            ? Number(parsed.maxLimit)
-            : DEFAULT_POPULAR.maxLimit,
-        ),
-      );
-      const ids = Array.isArray(parsed.productIds)
-        ? parsed.productIds
-            .map((x: unknown) => String(x ?? '').trim())
-            .filter(Boolean)
-            .slice(0, maxLimit)
-        : [];
-      return { productIds: ids, maxLimit };
-    } catch {
-      return { ...DEFAULT_POPULAR };
-    }
+  // ---------------------------------------------------------------------
+  // Home "popular" config — app_settings
+  // ---------------------------------------------------------------------
+
+  async getPopularConfig(): Promise<HomePopularConfig> {
+    const row = await this.prisma.appSetting.findUnique({
+      where: { key: SETTING_POPULAR },
+    });
+    const parsed = row?.value as Partial<HomePopularConfig> | null | undefined;
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_POPULAR };
+    const maxLimit = Math.max(
+      1,
+      Math.min(
+        POPULAR_HARD_MAX,
+        Number.isFinite(Number(parsed.maxLimit))
+          ? Number(parsed.maxLimit)
+          : DEFAULT_POPULAR.maxLimit,
+      ),
+    );
+    const ids = Array.isArray(parsed.productIds)
+      ? parsed.productIds
+          .map((x: unknown) => String(x ?? '').trim())
+          .filter(Boolean)
+          .slice(0, maxLimit)
+      : [];
+    return { productIds: ids, maxLimit };
   }
 
-  setPopularConfig(input: Partial<HomePopularConfig>): HomePopularConfig {
-    const cur = this.getPopularConfig();
+  async setPopularConfig(
+    input: Partial<HomePopularConfig>,
+  ): Promise<HomePopularConfig> {
+    const cur = await this.getPopularConfig();
     const maxLimit = Math.max(
       1,
       Math.min(
@@ -720,8 +1072,7 @@ export class ShopCatalogService {
     const rawIds = Array.isArray(input.productIds)
       ? input.productIds
       : cur.productIds;
-    const all = this.readAll();
-    const validIds = new Set(all.map((p) => p.id));
+    const validIds = new Set((await this.loadAll()).map((p) => p.id));
     const dedup: string[] = [];
     for (const id of rawIds) {
       const s = String(id ?? '').trim();
@@ -731,19 +1082,18 @@ export class ShopCatalogService {
       if (dedup.length >= maxLimit) break;
     }
     const next: HomePopularConfig = { productIds: dedup, maxLimit };
-    mkdirSync(resolve(process.cwd(), 'data'), { recursive: true });
-    writeFileSync(
-      this.popularFilePath(),
-      JSON.stringify(next, null, 2),
-      'utf-8',
-    );
+    await this.prisma.appSetting.upsert({
+      where: { key: SETTING_POPULAR },
+      create: { key: SETTING_POPULAR, value: toJsonDocument(next) },
+      update: { value: toJsonDocument(next) },
+    });
     return next;
   }
 
-  listPopularProducts(): ShopCatalogProduct[] {
-    const cfg = this.getPopularConfig();
+  async listPopularProducts(): Promise<ShopCatalogProduct[]> {
+    const cfg = await this.getPopularConfig();
     if (cfg.productIds.length === 0) return [];
-    const byId = new Map(this.readAll().map((p) => [p.id, p]));
+    const byId = new Map((await this.loadAll()).map((p) => [p.id, p]));
     const out: ShopCatalogProduct[] = [];
     for (const id of cfg.productIds) {
       const p = byId.get(id);
@@ -753,17 +1103,22 @@ export class ShopCatalogService {
     return out;
   }
 
-  /** Fixed path on the persistent disk (Render: mount at /opt/render/project/src/data). */
-  sitesCatalogFilePath(): string {
-    return resolve(process.cwd(), 'data', 'products.catalog.json');
+  // ---------------------------------------------------------------------
+  // moja-sites catalog (sync source). The uploaded copy lives in app_settings;
+  // local files / URL are fallbacks for dev and first-time setup.
+  // ---------------------------------------------------------------------
+
+  /** Label shown to admins for the stored upload (no longer a disk path). */
+  private sitesCatalogStoredLabel(): string {
+    return `app_settings:${SETTING_SITES_SOURCE}`;
   }
 
-  /** First existing catalog file, in priority order. */
+  /** Local file fallbacks, in priority order. */
   private findSitesCatalogPath(): string | null {
     const candidates: string[] = [];
     const envPath = process.env.MOJA_SITES_CATALOG_PATH?.trim();
     if (envPath) candidates.push(resolve(envPath));
-    candidates.push(this.sitesCatalogFilePath());
+    candidates.push(dataDir('products.catalog.json'));
     candidates.push(resolve(process.cwd(), 'config', 'products.catalog.json'));
     candidates.push(
       resolve(
@@ -780,65 +1135,77 @@ export class ShopCatalogService {
     return null;
   }
 
-  private preferredSitesCatalogPathForErrors(): string {
-    const envPath = process.env.MOJA_SITES_CATALOG_PATH?.trim();
-    if (envPath) return resolve(envPath);
-    return this.sitesCatalogFilePath();
-  }
-
   private deriveSitesCatalogUrl(): string | null {
     const explicit = process.env.MOJA_SITES_CATALOG_URL?.trim();
     if (explicit) return explicit;
     const shopBase = process.env.SHOP_WEB_BASE_URL?.trim();
     if (!shopBase) return null;
     try {
-      const origin = new URL(
-        shopBase.endsWith('/') ? shopBase : `${shopBase}/`,
-      ).origin;
+      const origin = new URL(shopBase.endsWith('/') ? shopBase : `${shopBase}/`)
+        .origin;
       return `${origin}/config/products.catalog.json`;
     } catch {
       return null;
     }
   }
 
-  getSitesCatalogFileInfo(): {
+  private async readStoredSitesCatalog(): Promise<{
+    catalog: SitesCatalog;
+    uploadedAt: string | null;
+  } | null> {
+    const row = await this.prisma.appSetting.findUnique({
+      where: { key: SETTING_SITES_SOURCE },
+    });
+    const value = row?.value as
+      | { catalog?: unknown; uploadedAt?: unknown }
+      | null
+      | undefined;
+    if (!value || typeof value !== 'object') return null;
+    try {
+      return {
+        catalog: this.parseSitesCatalog(JSON.stringify(value.catalog)),
+        uploadedAt:
+          typeof value.uploadedAt === 'string' ? value.uploadedAt : null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async getSitesCatalogFileInfo(): Promise<{
     exists: boolean;
     path: string;
     productCount?: number;
     mtime?: string;
-  } {
-    const path = this.sitesCatalogFilePath();
-    if (!existsSync(path)) {
-      return { exists: false, path };
+  }> {
+    const stored = await this.readStoredSitesCatalog();
+    if (!stored) {
+      return { exists: false, path: this.sitesCatalogStoredLabel() };
     }
-    try {
-      const raw = readFileSync(path, 'utf-8');
-      const catalog = this.parseSitesCatalog(raw);
-      const stat = statSync(path);
-      return {
-        exists: true,
-        path,
-        productCount: catalog.products.length,
-        mtime: stat.mtime.toISOString(),
-      };
-    } catch {
-      return { exists: true, path };
-    }
+    return {
+      exists: true,
+      path: this.sitesCatalogStoredLabel(),
+      productCount: stored.catalog.products.length,
+      mtime: stored.uploadedAt ?? undefined,
+    };
   }
 
-  saveSitesCatalogFile(raw: string): {
+  async saveSitesCatalogFile(raw: string): Promise<{
     path: string;
     productCount: number;
-  } {
+  }> {
     const catalog = this.parseSitesCatalog(raw);
-    mkdirSync(resolve(process.cwd(), 'data'), { recursive: true });
-    writeFileSync(
-      this.sitesCatalogFilePath(),
-      JSON.stringify(catalog, null, 2),
-      'utf-8',
-    );
+    const value = toJsonDocument({
+      catalog,
+      uploadedAt: new Date().toISOString(),
+    });
+    await this.prisma.appSetting.upsert({
+      where: { key: SETTING_SITES_SOURCE },
+      create: { key: SETTING_SITES_SOURCE, value },
+      update: { value },
+    });
     return {
-      path: this.sitesCatalogFilePath(),
+      path: this.sitesCatalogStoredLabel(),
       productCount: catalog.products.length,
     };
   }
@@ -880,28 +1247,47 @@ export class ShopCatalogService {
 
     const url = this.deriveSitesCatalogUrl();
     if (url) {
-      const res = await fetch(url);
-      if (res.ok) {
-        const text = await res.text();
-        return {
-          catalog: this.parseSitesCatalog(text),
-          source: 'url',
-          sourceLabel: url,
-        };
+      const explicitUrl = Boolean(process.env.MOJA_SITES_CATALOG_URL?.trim());
+      let failure: string | null = null;
+      try {
+        const res = await fetch(url);
+        if (res.ok) {
+          const text = await res.text();
+          return {
+            catalog: this.parseSitesCatalog(text),
+            source: 'url',
+            sourceLabel: url,
+          };
+        }
+        failure = `HTTP ${res.status}`;
+      } catch (err) {
+        // Connection refused / DNS / timeout — treat like a non-OK response.
+        failure = err instanceof Error ? err.message : String(err);
       }
-      if (process.env.MOJA_SITES_CATALOG_URL?.trim()) {
+      if (explicitUrl) {
         throw new BadRequestException(
-          `Failed to fetch moja-sites catalog (${res.status}) from MOJA_SITES_CATALOG_URL`,
+          `Failed to fetch moja-sites catalog (${failure}) from MOJA_SITES_CATALOG_URL`,
         );
       }
-      /* SHOP_WEB_BASE_URL-derived URL failed — fall through to local file */
+      this.logger.warn(
+        `moja-sites catalog fetch from ${url} failed (${failure}); using stored copy / local file`,
+      );
+      /* SHOP_WEB_BASE_URL-derived URL failed — fall through to stored copy / local file */
+    }
+
+    const stored = await this.readStoredSitesCatalog();
+    if (stored) {
+      return {
+        catalog: stored.catalog,
+        source: 'path',
+        sourceLabel: this.sitesCatalogStoredLabel(),
+      };
     }
 
     const path = this.findSitesCatalogPath();
     if (!path) {
-      const preferred = this.preferredSitesCatalogPathForErrors();
       throw new BadRequestException(
-        `moja-sites catalog not found. On Render: upload the catalog once below (saved to ${preferred}), or set MOJA_SITES_CATALOG_URL to a public JSON URL. Local dev: clone moja-sites as a sibling repo, or set MOJA_SITES_CATALOG_PATH.`,
+        'moja-sites catalog not found. Upload the catalog once in the admin (it is stored in the database), or set MOJA_SITES_CATALOG_URL to a public JSON URL. Local dev: clone moja-sites as a sibling repo, or set MOJA_SITES_CATALOG_PATH.',
       );
     }
     return {
@@ -911,23 +1297,22 @@ export class ShopCatalogService {
     };
   }
 
-  previewSyncFromSites(input: {
+  async previewSyncFromSites(input: {
     catalog?: SitesCatalog;
     mode?: ShopCatalogSyncMode;
     syncLayout?: boolean;
   }): Promise<ShopCatalogSyncPreview> {
-    return this.loadSitesCatalog(input.catalog).then(
-      ({ catalog, source, sourceLabel }) => {
-        const mode = input.mode ?? 'pricing_and_media';
-        return buildSyncPreview(
-          this.readAll(),
-          catalog,
-          mode,
-          source,
-          sourceLabel,
-          Boolean(input.syncLayout),
-        );
-      },
+    const { catalog, source, sourceLabel } = await this.loadSitesCatalog(
+      input.catalog,
+    );
+    const mode = input.mode ?? 'pricing_and_media';
+    return buildSyncPreview(
+      await this.loadAll(),
+      catalog,
+      mode,
+      source,
+      sourceLabel,
+      Boolean(input.syncLayout),
     );
   }
 
@@ -951,8 +1336,9 @@ export class ShopCatalogService {
     const syncLayout = Boolean(input.syncLayout);
     const writeSeedConfig = Boolean(input.writeSeedConfig);
 
+    const current = await this.loadAll();
     const preview = buildSyncPreview(
-      this.readAll(),
+      current,
       catalog,
       mode,
       source,
@@ -961,17 +1347,19 @@ export class ShopCatalogService {
     );
 
     const next = applySyncToMemberCatalog(
-      this.readAll(),
+      current,
       catalog,
       mode,
       createMissing,
     );
-    this.writeAll(next);
+    await this.saveAll(next);
 
+    // Dev convenience: refresh the committed seed under config/ so a fresh
+    // database boots with the synced catalog.
     if (writeSeedConfig) {
       mkdirSync(resolve(process.cwd(), 'config'), { recursive: true });
       writeFileSync(
-        this.seedFilePath(),
+        resolve(process.cwd(), 'config', 'shop-catalog.products.json'),
         JSON.stringify(next, null, 2),
         'utf-8',
       );
@@ -979,11 +1367,11 @@ export class ShopCatalogService {
 
     let layoutUpdated = false;
     if (syncLayout) {
-      this.setLayout(sitesCatalogToLayout(catalog));
+      await this.setLayout(sitesCatalogToLayout(catalog));
       layoutUpdated = true;
       if (writeSeedConfig) {
         writeFileSync(
-          this.layoutSeedFilePath(),
+          resolve(process.cwd(), 'config', 'shop-catalog.layout.json'),
           JSON.stringify(sitesCatalogToLayout(catalog), null, 2),
           'utf-8',
         );
@@ -999,6 +1387,187 @@ export class ShopCatalogService {
   }
 
   // ---------------------------------------------------------------------
+  // SalesPlay product-list CSV sync
+  //
+  // The POS is the master for product identity and price. The admin uploads
+  // the Back Office "Product list" export; we store it, diff it against the
+  // member catalog, and apply only what the admin ticks.
+  // ---------------------------------------------------------------------
+
+  /** Parses a SalesPlay Back Office product-list CSV export. */
+  parseSalesplayCsv(raw: string): SalesplayCsvParseResult {
+    // Excel writes a UTF-8 BOM. Left in, the first column parses as
+    // "<BOM>Product code" and every row looks like it has no product code.
+    const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+    let records: Record<string, string>[];
+    try {
+      records = parseCsv(text, {
+        columns: (header: string[]) => header.map((h) => h.trim()),
+        skip_empty_lines: true,
+        relax_column_count: true,
+        trim: true,
+      }) as Record<string, string>[];
+    } catch (err) {
+      throw new BadRequestException(
+        `Could not read the CSV: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (records.length === 0) {
+      throw new BadRequestException('The CSV has no rows.');
+    }
+    if (!('Product code' in records[0]) || !('Product name' in records[0])) {
+      throw new BadRequestException(
+        'This does not look like a SalesPlay product list. Expected "Product code" and "Product name" columns.',
+      );
+    }
+    return toSalesplayCsvRows(records);
+  }
+
+  async saveSalesplayCsv(
+    raw: string,
+  ): Promise<{ rowCount: number; skippedCount: number; uploadedAt: string }> {
+    const parsed = this.parseSalesplayCsv(raw);
+    const uploadedAt = new Date().toISOString();
+    const value = toJsonDocument({ csv: raw, uploadedAt });
+    await this.prisma.appSetting.upsert({
+      where: { key: SETTING_SALESPLAY_SOURCE },
+      create: { key: SETTING_SALESPLAY_SOURCE, value },
+      update: { value },
+    });
+    return {
+      rowCount: parsed.rows.length,
+      skippedCount: parsed.skipped.length,
+      uploadedAt,
+    };
+  }
+
+  async getSalesplayCsvInfo(): Promise<{
+    exists: boolean;
+    uploadedAt?: string;
+    rowCount?: number;
+  }> {
+    const stored = await this.readStoredSalesplayCsv();
+    if (!stored) return { exists: false };
+    return {
+      exists: true,
+      uploadedAt: stored.uploadedAt ?? undefined,
+      rowCount: this.parseSalesplayCsv(stored.csv).rows.length,
+    };
+  }
+
+  private async readStoredSalesplayCsv(): Promise<{
+    csv: string;
+    uploadedAt: string | null;
+  } | null> {
+    const row = await this.prisma.appSetting.findUnique({
+      where: { key: SETTING_SALESPLAY_SOURCE },
+    });
+    const value = row?.value as
+      | { csv?: unknown; uploadedAt?: unknown }
+      | null
+      | undefined;
+    if (!value || typeof value !== 'object' || typeof value.csv !== 'string') {
+      return null;
+    }
+    return {
+      csv: value.csv,
+      uploadedAt:
+        typeof value.uploadedAt === 'string' ? value.uploadedAt : null,
+    };
+  }
+
+  /** The CSV to diff against: the one just uploaded, else the stored copy. */
+  private async loadSalesplayCsv(raw?: string): Promise<string> {
+    if (raw?.trim()) return raw;
+    const stored = await this.readStoredSalesplayCsv();
+    if (!stored) {
+      throw new BadRequestException(
+        'No SalesPlay product list uploaded yet. Export "Product list" from SalesPlay Back Office and upload the CSV first.',
+      );
+    }
+    return stored.csv;
+  }
+
+  async previewSalesplaySync(input: {
+    csv?: string;
+    options?: SalesplaySyncOptions;
+  }): Promise<SalesplaySyncPlan> {
+    const parsed = this.parseSalesplayCsv(
+      await this.loadSalesplayCsv(input.csv),
+    );
+    return this.buildPlan(await this.loadAll(), parsed, input.options ?? {});
+  }
+
+  async applySalesplaySync(input: {
+    csv?: string;
+    options?: SalesplaySyncOptions;
+  }): Promise<{
+    plan: SalesplaySyncPlan;
+    productsUpdated: number;
+    productsCreated: number;
+    productsHidden: number;
+    productsDeleted: number;
+    deletedProductNames: string[];
+  }> {
+    const parsed = this.parseSalesplayCsv(
+      await this.loadSalesplayCsv(input.csv),
+    );
+    const current = await this.loadAll();
+    const plan = await this.buildPlan(current, parsed, input.options ?? {});
+    const { updated, created, hidden, deleted } = applySalesplaySyncPlan(
+      current,
+      plan,
+    );
+
+    // One row at a time, never saveAll(): this sync only ever touches the
+    // products it names, so a catalog product the POS has never heard of is
+    // left exactly as it is instead of being changed behind the admin's back.
+    for (const p of updated) {
+      await this.saveProduct(p);
+    }
+    for (const p of created) {
+      await this.saveProduct(this.normalizeProduct(p), { includeStock: true });
+    }
+    for (const p of deleted) {
+      await this.deleteProduct(p.id);
+    }
+
+    return {
+      plan,
+      productsUpdated: updated.length,
+      productsCreated: created.length,
+      productsHidden: hidden.length,
+      productsDeleted: deleted.length,
+      deletedProductNames: deleted.map((p) => p.name),
+    };
+  }
+
+  /**
+   * Adds the facts the pure planner cannot look up for itself — currently
+   * which products still have an order in flight, so removal never takes a
+   * cake the kitchen is mid-way through.
+   */
+  private async buildPlan(
+    products: ShopCatalogProduct[],
+    parsed: SalesplayCsvParseResult,
+    options: SalesplaySyncOptions,
+  ): Promise<SalesplaySyncPlan> {
+    let productIdsWithOpenOrders: string[] = [];
+    if (options.missingAction && options.missingAction !== 'keep') {
+      const rows = await this.prisma.customerOrderLine.findMany({
+        where: { order: { status: { in: OPEN_ORDER_STATUSES } } },
+        select: { productId: true },
+        distinct: ['productId'],
+      });
+      productIdsWithOpenOrders = rows.map((r) => r.productId);
+    }
+    return buildSalesplaySyncPlan(products, parsed, {
+      ...options,
+      productIdsWithOpenOrders,
+    });
+  }
+
+  // ---------------------------------------------------------------------
   // SalesPlay product mapping
   // ---------------------------------------------------------------------
 
@@ -1007,11 +1576,11 @@ export class ShopCatalogService {
    * code when the line has a matching variant label, else the product-level
    * code, else null (caller falls back to the catalog product id).
    */
-  resolveSalesplayProductCode(
+  async resolveSalesplayProductCode(
     productId: string,
     variantLabel?: string | null,
-  ): string | null {
-    const product = this.readAll().find((p) => p.id === productId);
+  ): Promise<string | null> {
+    const product = await this.loadOne(productId);
     if (!product) return null;
     const label = variantLabel?.trim();
     if (label && product.salesplayVariantCodes) {
@@ -1027,9 +1596,9 @@ export class ShopCatalogService {
    * their parent product (reporting is product-level). Codes are matched
    * case-insensitively (keys are lower-cased).
    */
-  salesplayCodeIndex(): Map<string, SalesplayCodeMapping> {
+  async salesplayCodeIndex(): Promise<Map<string, SalesplayCodeMapping>> {
     const index = new Map<string, SalesplayCodeMapping>();
-    for (const p of this.readAll()) {
+    for (const p of await this.loadAll()) {
       const productCode = p.salesplayProductCode?.trim();
       if (productCode) {
         index.set(productCode.toLowerCase(), {
@@ -1056,12 +1625,116 @@ export class ShopCatalogService {
   }
 
   /**
+   * Checks SalesPlay product codes typed in the admin: is each one in the
+   * SalesPlay product list (the Back Office export uploaded on the sync
+   * screen), has it been sold at the till, and is another catalog product or
+   * size already using it. `inProductList` is null when no product list has
+   * been uploaded yet.
+   */
+  async checkSalesplayCodes(codes: string[]): Promise<{
+    productListUploadedAt: string | null;
+    results: {
+      code: string;
+      inProductList: boolean | null;
+      productListName: string | null;
+      productListEnabled: boolean | null;
+      tillSales: number;
+      tillName: string | null;
+      usedBy: {
+        productId: string;
+        name: string;
+        variantLabel: string | null;
+      }[];
+    }[];
+  }> {
+    const wanted = [
+      ...new Set(codes.map((c) => c.trim()).filter(Boolean)),
+    ].slice(0, 100);
+
+    const stored = await this.readStoredSalesplayCsv();
+    const listByCode = new Map<string, { name: string; enabled: boolean }>();
+    if (stored) {
+      for (const row of this.parseSalesplayCsv(stored.csv).rows) {
+        listByCode.set(row.code.trim().toLowerCase(), {
+          name: row.name,
+          enabled: row.enabled,
+        });
+      }
+    }
+
+    const sold =
+      wanted.length === 0
+        ? []
+        : await this.prisma.posReceiptLine.groupBy({
+            by: ['productCode'],
+            where: { productCode: { in: wanted } },
+            _count: { _all: true },
+            _max: { name: true },
+          });
+    const soldByCode = new Map(
+      sold.map((r) => [
+        (r.productCode ?? '').toLowerCase(),
+        { count: r._count._all, name: r._max.name ?? null },
+      ]),
+    );
+
+    // Every place a code is mapped, so a code typed twice is caught.
+    const usedBy = new Map<
+      string,
+      { productId: string; name: string; variantLabel: string | null }[]
+    >();
+    const addUse = (
+      code: string | null | undefined,
+      use: { productId: string; name: string; variantLabel: string | null },
+    ) => {
+      const key = code?.trim().toLowerCase();
+      if (!key) return;
+      usedBy.set(key, [...(usedBy.get(key) ?? []), use]);
+    };
+    for (const p of await this.loadAll()) {
+      addUse(p.salesplayProductCode, {
+        productId: p.id,
+        name: p.name,
+        variantLabel: null,
+      });
+      for (const [label, code] of Object.entries(
+        p.salesplayVariantCodes ?? {},
+      )) {
+        addUse(code, { productId: p.id, name: p.name, variantLabel: label });
+      }
+    }
+
+    return {
+      productListUploadedAt: stored?.uploadedAt ?? null,
+      results: wanted.map((code) => {
+        const key = code.toLowerCase();
+        const listed = listByCode.get(key);
+        const till = soldByCode.get(key);
+        return {
+          code,
+          inProductList: stored ? Boolean(listed) : null,
+          productListName: listed?.name ?? null,
+          productListEnabled: listed ? listed.enabled : null,
+          tillSales: till?.count ?? 0,
+          tillName: till?.name ?? null,
+          usedBy: usedBy.get(key) ?? [],
+        };
+      }),
+    };
+  }
+
+  /**
    * Distinct product codes seen on POS receipt lines (with a sample name and
    * how often each sold), to help the admin match catalog products to
    * SalesPlay codes without leaving the dashboard.
    */
   async listKnownSalesplayCodes(): Promise<
-    { code: string; name: string; lineCount: number; mappedProductId: string | null }[]
+    {
+      code: string;
+      name: string;
+      lineCount: number;
+      mappedProductId: string | null;
+    }[]
   > {
     const rows = await this.prisma.posReceiptLine.groupBy({
       by: ['productCode'],
@@ -1071,7 +1744,7 @@ export class ShopCatalogService {
       orderBy: { _count: { productCode: 'desc' } },
       take: 500,
     });
-    const index = this.salesplayCodeIndex();
+    const index = await this.salesplayCodeIndex();
     return rows
       .filter((r) => r.productCode?.trim())
       .map((r) => {
@@ -1091,10 +1764,12 @@ export class ShopCatalogService {
   // so the resulting public URL is /uploads/products/<file>. resolveApiAssetUrl
   // on the client side prepends the API base, giving the same absolute URL to
   // the member app and any other consumer (e.g. moja-sites) pointing at this API.
+  // NOTE: uploads still live on local disk — mount a persistent volume for
+  // data/ (see docs/DEPLOYMENT.md §6.1) or move to object storage.
   // ---------------------------------------------------------------------
 
   private productImagesDir(): string {
-    return resolve(process.cwd(), 'data', 'uploads', 'products');
+    return dataDir('uploads', 'products');
   }
 
   private tryRemoveLocalProductImage(url: string | null | undefined): void {
@@ -1110,7 +1785,7 @@ export class ShopCatalogService {
     }
   }
 
-  attachProductImage(
+  async attachProductImage(
     id: string,
     file: {
       buffer: Buffer;
@@ -1118,7 +1793,7 @@ export class ShopCatalogService {
       originalname?: string;
       size: number;
     },
-  ): ShopCatalogProduct {
+  ): Promise<ShopCatalogProduct> {
     if (!file || !file.buffer || !file.buffer.length) {
       throw new BadRequestException('No file provided');
     }
@@ -1139,9 +1814,8 @@ export class ShopCatalogService {
       );
     }
 
-    const all = this.readAll();
-    const idx = all.findIndex((p) => p.id === id);
-    if (idx < 0) throw new NotFoundException('Product not found');
+    const cur = await this.loadOne(id);
+    if (!cur) throw new NotFoundException('Product not found');
 
     mkdirSync(this.productImagesDir(), { recursive: true });
     const safeId = id.replace(/[^a-z0-9_-]/gi, '_');
@@ -1149,40 +1823,38 @@ export class ShopCatalogService {
     const diskPath = resolve(this.productImagesDir(), filename);
     writeFileSync(diskPath, file.buffer);
 
-    const prevUrl = all[idx].imageUrl;
+    const prevUrl = cur.imageUrl;
     const publicUrl = `${PRODUCT_IMAGE_PUBLIC_PREFIX}${filename}`;
-    const existingImages = Array.isArray(all[idx].images) ? all[idx].images! : [];
+    const existingImages = Array.isArray(cur.images) ? cur.images : [];
     const nextImages = [
-      { src: publicUrl, alt: all[idx].name },
-      ...existingImages.filter((img) => img.src !== prevUrl && img.src !== publicUrl),
+      { src: publicUrl, alt: cur.name },
+      ...existingImages.filter(
+        (img) => img.src !== prevUrl && img.src !== publicUrl,
+      ),
     ];
-    all[idx] = {
-      ...all[idx],
+    const saved = await this.saveProduct({
+      ...cur,
       imageUrl: publicUrl,
       images: nextImages,
-      syncOverrides: mergeSyncOverrides(all[idx].syncOverrides, ['imageUrl']),
-    };
-    this.writeAll(all);
+      syncOverrides: mergeSyncOverrides(cur.syncOverrides, ['imageUrl']),
+    });
 
     if (prevUrl && prevUrl !== publicUrl) {
       this.tryRemoveLocalProductImage(prevUrl);
     }
-    return all[idx];
+    return saved;
   }
 
-  clearProductImage(id: string): ShopCatalogProduct {
-    const all = this.readAll();
-    const idx = all.findIndex((p) => p.id === id);
-    if (idx < 0) throw new NotFoundException('Product not found');
-    const prev = all[idx].imageUrl;
+  async clearProductImage(id: string): Promise<ShopCatalogProduct> {
+    const cur = await this.loadOne(id);
+    if (!cur) throw new NotFoundException('Product not found');
+    const prev = cur.imageUrl;
     if (prev) this.tryRemoveLocalProductImage(prev);
-    all[idx] = {
-      ...all[idx],
+    return this.saveProduct({
+      ...cur,
       imageUrl: '',
       images: undefined,
-      syncOverrides: mergeSyncOverrides(all[idx].syncOverrides, ['imageUrl']),
-    };
-    this.writeAll(all);
-    return all[idx];
+      syncOverrides: mergeSyncOverrides(cur.syncOverrides, ['imageUrl']),
+    });
   }
 }

@@ -80,6 +80,10 @@ Copy **`.env.example`** to **`.env`** on the server (or inject equivalent keys f
 | `JWT_SECRET` | Signs member access tokens. Use a long random string; rotating it logs everyone out. |
 | `JWT_EXPIRES_IN_SEC` | Member session length (default in example: 604800). |
 | `PORT` | API listen port (default **3153**). Your reverse proxy forwards to this. |
+| `NODE_ENV` | Set to **`production`** on the server. Enables the boot-time readiness gate (§12 step 1b). |
+| `DATA_DIR` | Absolute path of the writable data directory (uploads, JSON settings, import/export files). Point it at the **persistent volume mount** (see §6.1); defaults to `<cwd>/data`. |
+| `PAYMENTS_DEMO_MODE` | Must be **unset/false** in production — when true, checkout completes without charging. |
+| `XENDIT_SECRET_KEY`, `XENDIT_WEBHOOK_TOKEN` | Live (`xnd_production_…`) secret key and the callback-verification token; set the same token in the Xendit dashboard webhook settings. |
 | `CLIENT_WEB_ORIGIN` | **Comma-separated** browser origins allowed for CORS (member app + ops app + any other frontends). Example: `https://app.example.com,https://ops.example.com`. |
 | `ADMIN_API_KEYS` | Comma-separated keys for legacy `x-admin-api-key` admin routes (if still used). |
 | `ADMIN_JWT_SECRET` | Optional; defaults to `JWT_SECRET` if unset. Used for admin Bearer JWT. |
@@ -89,6 +93,7 @@ Copy **`.env.example`** to **`.env`** on the server (or inject equivalent keys f
 | `WHATSAPP_PROVIDER` | `meta` (default) or `twilio`. Selects which WhatsApp transport to use. OTP is sent only on first-time registration and forgot-PIN recovery; routine sign-in always uses PIN. |
 | `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID` | Required for real OTP via Meta WhatsApp Cloud API (`WHATSAPP_PROVIDER=meta`). |
 | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_WHATSAPP_FROM` or `TWILIO_MESSAGING_SERVICE_SID` | Required for real OTP via Twilio WhatsApp (`WHATSAPP_PROVIDER=twilio`). Add `TWILIO_WHATSAPP_CONTENT_SID` for production templates. |
+| `WHATSAPP_ORDER_READY_TEMPLATE_NAME` (Meta) or `TWILIO_WHATSAPP_ORDER_READY_CONTENT_SID` (Twilio) | Approved utility template for "order ready". Until it is set, the kitchen's mark-ready action emails the member instead. Same three-variable shape for placed (`WHATSAPP_ORDER_PLACED_TEMPLATE_NAME`) and cancelled. See `.env.example`. |
 | `FEATURE_SHOP_SSO`, `FEATURE_CAMPAIGN_ASYNC` | Feature flags; see [rollout-checklist.md](rollout-checklist.md). |
 | `SHOP_WEB_BASE_URL`, `SHOP_HANDOFF_*` | Shop SSO handoff; see [shop-ecosystem-sso-plan.md](shop-ecosystem-sso-plan.md). |
 
@@ -173,21 +178,19 @@ The API writes admin-managed assets to **`<cwd>/data/`** on the local filesystem
 | `data/uploads/home-ads/<filename>.{png,jpg,webp,gif}` | Uploaded carousel images, served via `GET /uploads/home-ads/...` |
 | `data/uploads/products/<filename>.{png,jpg,webp,gif}` | Uploaded shop product images, served via `GET /uploads/products/...` |
 | `data/uploads/voucher-defs/<filename>.{png,jpg,webp,gif}` | Uploaded voucher hero images, served via `GET /uploads/voucher-defs/...` |
-| `data/shop-catalog.products.json` | Live shop catalog (prices, descriptions, `imageUrl`, etc.) |
-| `data/shop-catalog.layout.json` | Shop home layout (featured + sections) |
-| `data/home-popular.json` | Home "Popular items" curated list |
-| `data/products.catalog.json` | moja-sites catalog copy for **Sync from moja-sites** (upload once in admin) |
+
+**Shop catalog is in Postgres, not in `data/`** (since migration `20260919090000_shop_products_to_db`): products + kitchen stock live in `shop_products`; the shop layout, "Popular items" list and the uploaded moja-sites catalog copy live in `app_settings` (`shop_catalog.layout`, `shop_catalog.popular`, `shop_catalog.sites_source`). On the first boot after upgrading, the API imports the legacy `data/shop-catalog.products.json`, `data/shop-catalog.layout.json` and `data/home-popular.json` (falling back to the `config/` seeds) **once** when the table is empty — check the boot log for `Seeded N shop products from …`. The legacy files are not read again afterwards and can be deleted.
 
 `data/` is in `.gitignore`, so on hosts where each deploy spins up a **fresh container** (Render, Railway, Fly, Heroku, Cloud Run, etc.) this folder is empty after every redeploy and the carousel resets to the three hardcoded `DEFAULT_SLIDES` in `src/home-ads/home-ads.service.ts`. Any uploaded images become broken links.
 
-**Fix:** mount a persistent volume at `<cwd>/data` so writes survive redeploys.
+**Fix:** mount a persistent volume and point **`DATA_DIR`** at it (any absolute path — it no longer has to be inside the repo checkout). Without `DATA_DIR` the API uses `<cwd>/data`.
 
 | Host | How |
 |------|-----|
-| **Render** | Service → **Disks** → Add Disk. Mount Path: **`/opt/render/project/src/data`**. Size: 1 GB is enough. Requires Starter plan or above. Disks attach to a single instance — do not scale beyond 1 instance. |
-| **Railway** | Service → Volumes → New Volume → mount at the working directory's `data` (typically `/app/data`). |
-| **Fly.io** | `fly volumes create moja_data --size 1` then add `[mounts]` in `fly.toml` with `destination = "/app/data"`. |
-| **VPS / Docker** | Bind-mount the host directory: `-v /var/lib/moja/data:/app/data` (or wherever your repo lives in the container). |
+| **Render** | Service → **Disks** → Add Disk. Mount Path: **`/var/data`**, then set `DATA_DIR=/var/data`. Size: 1 GB is enough. Requires Starter plan or above. Disks attach to a single instance — do not scale beyond 1 instance. |
+| **Railway** | Service → Volumes → New Volume → mount at e.g. `/data`, then set `DATA_DIR=/data`. |
+| **Fly.io** | `fly volumes create moja_data --size 1` then add `[mounts]` in `fly.toml` with `destination = "/data"` and set `DATA_DIR=/data`. |
+| **VPS / Docker** | Bind-mount the host directory: `-v /var/lib/moja/data:/data` and set `DATA_DIR=/data`. |
 | **Heroku / pure-serverless** | No persistent FS available — switch to object storage (S3 / Cloudflare R2 / Supabase Storage) and store slide metadata in Postgres. Not currently implemented in this repo. |
 
 After mounting, re-upload your carousel slides once via `/admin-dashboard → Settings → Home ad carousel`, then trigger a second redeploy to confirm they survive.
@@ -255,6 +258,7 @@ Point previews at your staging API to verify CORS and auth before going live.
    - **Meta**: set **`WHATSAPP_ACCESS_TOKEN`** and **`WHATSAPP_PHONE_NUMBER_ID`** per [README](../README.md) Meta setup. Use an **approved template** in production (`WHATSAPP_OTP_TEMPLATE_NAME` / `WHATSAPP_OTP_TEMPLATE_LANG`).
    - **Twilio**: set **`TWILIO_ACCOUNT_SID`**, **`TWILIO_AUTH_TOKEN`**, and either **`TWILIO_WHATSAPP_FROM`** (approved WhatsApp sender) or **`TWILIO_MESSAGING_SERVICE_SID`**. Use an **approved Content template** in production via **`TWILIO_WHATSAPP_CONTENT_SID`** (plain `Body` only works inside the 24h window or Sandbox).
 3. Remove or avoid **`OTP_MOCK_FIXED_CODE`** in production.
+4. **Order-ready notices.** Submit the utility templates in `.env.example` (three variables: name, order number, detail) and set `WHATSAPP_ORDER_READY_TEMPLATE_NAME` or `TWILIO_WHATSAPP_ORDER_READY_CONTENT_SID` once Meta approves them. Until then, mark-ready emails the member when `RESEND_API_KEY` and a from-address are set. `GET /health/readiness` reports `order_ready_notification` as a warning while the template is missing.
 
 ---
 
@@ -276,6 +280,7 @@ Run through these on **production URLs**:
 | Step | Action |
 |------|--------|
 | 1 | `GET https://api.example.com/health` returns `ok`. |
+| 1b | `GET https://api.example.com/health/readiness` with an admin API key (`x-admin-api-key`) or admin Bearer token returns `"ready": true` and every check `ok`. The same checks run at boot: with `NODE_ENV=production` the API **refuses to start** while a `critical` check fails (demo payments on, mock OTP, weak secrets, localhost CORS origin, unwritable data dir, DB down). `READINESS_ALLOW_UNSAFE=true` overrides this for a staged cut-over only. |
 | 2 | Member web loads with no console errors; OTP request/verify works (or expected error if WhatsApp misconfigured). |
 | 3 | Sign in, open profile and perks; vouchers vs rewards match admin flags (`showInRewardsCatalog` and issued vouchers). |
 | 4 | Ops UI: enter `x-ops-api-key` (or configured flow); queue endpoints respond. |
@@ -334,3 +339,11 @@ cd ops-queue-web && npm ci && npm run build
 ```
 
 Document the **exact** hostnames, key rotation dates, and migration versions applied in your internal runbook when you execute a real deployment.
+
+---
+
+## 17. Pre-deploy performance baseline (advisory)
+
+From the repository root, run `npm run perf:baseline`. This development-only check rebuilds both public web apps against a deterministic local fixture API; it does not contact production or change runtime configuration. Chrome must be installed, or supplied through `CHROME_PATH`.
+
+Read `reports/performance/baseline.md` for the median summary and `baseline.json` for raw samples. Every sample uses an independent cold-cache browser context. A real control is clicked for INP; unavailable Event Timing data is warned and never treated as a pass. A warning means the page exceeded LCP 2.5 s, CLS 0.1, or INP 200 ms under the simulated 390×844, slow-4G, 4× CPU profile. These thresholds are initially non-blocking; compare the JSON `schemaVersion`, page IDs, metric keys, and sample counts between runs when checking report stability.

@@ -1,86 +1,13 @@
 import { Controller, Get, Header } from '@nestjs/common';
-import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-
-const DEFAULT_DASHBOARD_CONFIG = {
-  menuGroups: {
-    dashboard: { showGroup: false, showSubmenu: true },
-    customers: { showGroup: true, showSubmenu: true },
-    bento: { showGroup: true, showSubmenu: true },
-    wallet: { showGroup: false, showSubmenu: true },
-    loyalty: { showGroup: true, showSubmenu: true },
-    campaigns: { showGroup: false, showSubmenu: true },
-    mailer: { showGroup: true, showSubmenu: true },
-    'data-tools': { showGroup: false, showSubmenu: true },
-    finance: { showGroup: true, showSubmenu: true },
-    reports: { showGroup: false, showSubmenu: true },
-    settings: { showGroup: true, showSubmenu: true },
-    audit: { showGroup: false, showSubmenu: true },
-  },
-  menuViews: {
-    'dashboard-overview': true,
-    'dashboard-activity': true,
-    'dashboard-employees': true,
-    'customers-list': true,
-    'customers-walkin': true,
-    'customer-orders': true,
-    'bento-overview': true,
-    'bento-sales': true,
-    'bento-menu': true,
-    'bento-pricing': true,
-    'bento-operations': true,
-    'bento-orders': true,
-    'bento-vouchers': true,
-    'voucher-campaigns': true,
-    'voucher-redeem': true,
-    'gift-rewards': true,
-    'mailer-campaigns': true,
-    'settings-shopping-catalog': true,
-    'settings-shop-layout': true,
-    'settings-popular-items': true,
-    'settings-home-ads': true,
-    'settings-system': true,
-    'reports-customers': true,
-    'reports-sales': true,
-    'finance-overview': true,
-    'finance-transactions': true,
-    'finance-daily': true,
-    'finance-sync': true,
-  },
-};
+import { AdminDashboardMenuService } from './admin-dashboard-menu.service';
 
 @Controller()
 export class AdminDashboardController {
+  constructor(private readonly menu: AdminDashboardMenuService) {}
+
   @Get('admin-dashboard/config.json')
   getDashboardConfig() {
-    return this.readDashboardConfig();
-  }
-
-  private readDashboardConfig() {
-    const path = resolve(process.cwd(), 'admin-dashboard.config.json');
-    if (!existsSync(path)) return DEFAULT_DASHBOARD_CONFIG;
-    try {
-      const raw = readFileSync(path, 'utf-8');
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== 'object')
-        return DEFAULT_DASHBOARD_CONFIG;
-      const pg =
-        parsed.menuGroups && typeof parsed.menuGroups === 'object'
-          ? parsed.menuGroups
-          : {};
-      const pv =
-        parsed.menuViews && typeof parsed.menuViews === 'object'
-          ? parsed.menuViews
-          : {};
-      return {
-        ...DEFAULT_DASHBOARD_CONFIG,
-        ...parsed,
-        menuGroups: { ...DEFAULT_DASHBOARD_CONFIG.menuGroups, ...pg },
-        menuViews: { ...DEFAULT_DASHBOARD_CONFIG.menuViews, ...pv },
-      };
-    } catch {
-      return DEFAULT_DASHBOARD_CONFIG;
-    }
+    return this.menu.sidebarConfig();
   }
 
   @Get('admin-dashboard')
@@ -584,6 +511,25 @@ export class AdminDashboardController {
       border: 1px solid var(--border);
       overflow: hidden;
     }
+    /* Walk-in member forms: stacked label above a full-width field. */
+    #customers-walkin label {
+      display: block;
+      margin-bottom: 4px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    #customers-walkin input[type="text"],
+    #customers-walkin input[type="password"] {
+      display: block;
+      width: 100%;
+      max-width: 420px;
+      box-sizing: border-box;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      font: inherit;
+    }
     .sheet-head {
       display: flex;
       align-items: center;
@@ -1004,6 +950,14 @@ export class AdminDashboardController {
         box-shadow: none;
       }
     }
+    .mv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; padding: 16px 20px 20px; }
+    .mv-group { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; background: var(--surface); }
+    .mv-group-head { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; color: var(--text); padding-bottom: 8px; margin-bottom: 6px; border-bottom: 1px solid #e2e8f0; }
+    .mv-group-head label { display: flex; align-items: center; gap: 8px; flex: 1; margin: 0; font-size: 14px; cursor: pointer; }
+    .mv-lock { font-size: 10px; font-weight: 600; color: #1d4ed8; background: #dbeafe; border-radius: 999px; padding: 1px 7px; white-space: nowrap; margin-left: 4px; }
+    .mv-item { display: flex; align-items: center; gap: 8px; padding: 5px 0; font-size: 13px; font-weight: 500; color: var(--text); margin: 0; cursor: pointer; }
+    .mv-item:has(input:disabled) { cursor: not-allowed; color: var(--text-muted); }
+    .mv-group input[type=checkbox] { width: 16px; height: 16px; margin: 0; }
   </style>
 </head>
 <body class="login-locked">
@@ -1013,17 +967,17 @@ export class AdminDashboardController {
       <h1 class="login-title">Sign in</h1>
       <p class="login-lead">Authenticate before accessing the back-office dashboard.</p>
       <div class="auth-form-grid">
-        <div class="auth-mode-tabs">
-          <button type="button" class="auth-mode-btn active" id="authTabKey">API key</button>
-          <button type="button" class="auth-mode-btn" id="authTabJwt">Email &amp; password</button>
+        <div class="auth-mode-tabs hidden">
+          <button type="button" class="auth-mode-btn" id="authTabKey">API key</button>
+          <button type="button" class="auth-mode-btn active" id="authTabJwt">Email &amp; password</button>
         </div>
-        <div id="authKeyPanel">
+        <div id="authKeyPanel" class="hidden">
           <div class="form-section" style="margin-top:0">
             <label for="apiKey">Admin API key</label>
             <input id="apiKey" type="password" placeholder="From ADMIN_API_KEYS in server env" autocomplete="off" />
           </div>
         </div>
-        <div id="authJwtPanel" class="hidden">
+        <div id="authJwtPanel">
           <div class="form-section" style="margin-top:0">
             <label for="adminEmail">Admin email</label>
             <input id="adminEmail" type="email" placeholder="admin@example.com" autocomplete="username" />
@@ -1033,7 +987,7 @@ export class AdminDashboardController {
             <input id="adminPassword" type="password" placeholder="Password" autocomplete="current-password" />
           </div>
         </div>
-        <p class="muted-hint" id="authHelpText">Use an API key for service access, or sign in with admin credentials.</p>
+        <p class="muted-hint" id="authHelpText">Sign in with your admin email and password — the same account as admin-web and the ops screens.</p>
       </div>
       <button type="button" class="btn-primary" id="loginSubmitBtn" style="width:100%;margin-top:8px">Sign in</button>
       <p class="login-status" id="loginStatus" aria-live="polite"></p>
@@ -1083,7 +1037,10 @@ export class AdminDashboardController {
             </button>
           </div>
         </details>
-        <details class="nav-group" data-menu-group="bento" open>
+        <!-- Collapsed by default: bento is no longer an active product line.
+             The views still work for the remaining subscriptions and for
+             historical reporting — see bento-web/DEPRECATED.md. -->
+        <details class="nav-group" data-menu-group="bento">
           <summary>Bento (meal plans)</summary>
           <div class="nav-items">
             <button type="button" class="nav-btn nav-sub" data-view="bento-overview">
@@ -1250,6 +1207,7 @@ export class AdminDashboardController {
             <button type="button" class="nav-btn nav-sub" data-view="settings-home-ads">Home ad carousel</button>
             <button type="button" class="nav-btn nav-sub" data-view="dashboard-employees">Employees &amp; payroll</button>
             <button type="button" class="nav-btn nav-sub" data-view="settings-system">System config</button>
+            <button type="button" class="nav-btn nav-sub" data-view="settings-menu">Menu visibility</button>
           </div>
         </details>
         <details class="nav-group" data-menu-group="audit" open>
@@ -1576,7 +1534,12 @@ export class AdminDashboardController {
               </span>
               <span>
                 <label for="customerTierFilter">Tier</label>
-                <input type="text" id="customerTierFilter" placeholder="e.g. standard" style="width:120px" />
+                <select id="customerTierFilter">
+                  <option value="">All</option>
+                  <option value="silver">Silver (under 1,000 pts)</option>
+                  <option value="gold">Gold (1,000+ pts)</option>
+                  <option value="platinum">Platinum (2,000+ pts)</option>
+                </select>
               </span>
               <span>
                 <label for="customerSourceFilter">Source</label>
@@ -1661,12 +1624,13 @@ export class AdminDashboardController {
 
           <div class="sheet" style="margin-top:16px">
             <div class="sheet-head">
-              <h2>Backfill points</h2>
+              <h2>Backfill or revert points</h2>
             </div>
-            <div style="padding:12px 20px;max-width:520px">
+            <div style="padding:12px 20px;max-width:760px">
               <p class="field-hint" style="margin-top:0">
-                Retroactively credit points for purchases made before a member joined. Requires your own
-                admin password as confirmation.
+                Retroactively credit points for purchases made before a member joined (requires your own
+                admin password), or revert points that were credited by mistake. Find the member by phone in
+                any format, e.g. 012-345 6789 or 60123456789.
               </p>
               <div class="form-row-2" style="gap:12px;max-width:520px">
                 <div>
@@ -1692,6 +1656,21 @@ export class AdminDashboardController {
                 <div style="margin-top:14px;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
                   <button type="button" class="btn-primary" id="wmBfSubmitBtn">Credit points</button>
                   <span class="field-hint" id="wmBfResult" style="margin:0"></span>
+                </div>
+              </div>
+
+              <div id="wmPtsPanel" style="display:none;margin-top:22px">
+                <h3 style="margin:0 0 4px;font-size:14px">Points history — revert a wrong credit</h3>
+                <p class="field-hint" style="margin:0 0 8px">
+                  <strong>Reverse</strong> takes back points that were credited (backfills, purchases, campaigns, adjustments)
+                  with your reason. The original entry stays for the audit trail, and each entry can be reversed once.
+                </p>
+                <p class="field-hint" id="wmPtsResult" style="margin:0 0 6px"></p>
+                <div class="table-wrap" style="max-height:360px;overflow:auto">
+                  <table class="data mk-mini-table" style="width:100%">
+                    <thead><tr><th>When</th><th>Type / reason</th><th style="text-align:right">Points</th><th style="text-align:right">Balance after</th><th></th></tr></thead>
+                    <tbody id="wmPtsBody"></tbody>
+                  </table>
                 </div>
               </div>
             </div>
@@ -1861,7 +1840,8 @@ export class AdminDashboardController {
           <div class="sheet">
             <div class="sheet-head"><h2>Top-up bonus rules</h2></div>
             <div class="coming-soon">
-              Configure wallet bonus rules via <code>GET/PATCH /admin/master/rules</code> (business rules) when exposed in the UI. This screen is reserved for finance-owned top-up incentives.
+              Top-up and bonus settings (for example top up RM100, get RM20 extra) are managed in the new admin under
+              <strong>Rewards &amp; Loyalty → Top-up &amp; bonus</strong>.
             </div>
           </div>
         </section>
@@ -2325,6 +2305,25 @@ export class AdminDashboardController {
               </div>
             </div>
           </div>
+
+          <div class="sheet">
+            <div class="sheet-head"><h2>Older rewards (voucher series)</h2></div>
+            <div style="padding:12px 20px;max-width:1040px">
+              <p class="field-hint" style="margin-top:0">
+                Rewards set up in the earlier voucher-series system. Those marked <strong>Shown</strong> appear in the member app's
+                Rewards list <em>alongside</em> the gift rewards above, so a reward set up in both places shows twice.
+                <strong>Hide</strong> one copy to remove the duplicate. Hiding only takes it off the list: nothing is deleted and
+                vouchers members already redeemed keep working.
+              </p>
+              <p class="field-hint" id="lrResult" style="margin:0 0 6px"></p>
+              <div class="table-wrap">
+                <table class="data mk-mini-table" style="width:100%">
+                  <thead><tr><th>Reward</th><th style="text-align:right">Points</th><th style="text-align:right">Value</th><th style="text-align:right">Min spend</th><th>Status</th><th>In member app</th><th></th></tr></thead>
+                  <tbody id="lrBody"><tr><td colspan="7">Loading…</td></tr></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
         </section>
 
         <section id="campaigns-segments" class="tab-panel hidden">
@@ -2451,7 +2450,7 @@ export class AdminDashboardController {
 
               <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:14px 16px;margin-bottom:16px">
                 <h3 style="margin:0 0 4px;font-size:14px">2 &middot; Draft the email &mdash; <span id="mailEditorMode">new campaign</span></h3>
-                <p class="field-hint" style="margin-top:0">Use <code>{{name}}</code> anywhere in the subject or body to insert the member's name. With an attached voucher you can also use <code>{{voucher_title}}</code>, <code>{{voucher_code}}</code> and <code>{{voucher_expiry}}</code>. The body is placed inside the branded layout (logo header, footer, unsubscribe link) automatically.</p>
+                <p class="field-hint" style="margin-top:0">Use <code>{{name}}</code> anywhere in the subject or body to insert the member's name. Campaigns are written content only: vouchers are sent from Voucher campaigns, and their codes are never emailed. The body is placed inside the branded layout (logo header, footer, unsubscribe link) automatically.</p>
                 <input type="hidden" id="mailEditingId" value="" />
                 <input type="hidden" id="mailTemplateKind" value="PLAIN" />
                 <div class="vc-form">
@@ -2481,19 +2480,16 @@ export class AdminDashboardController {
                   </div>
                   <div class="vc-field">
                     <label for="mailTier">Member tier</label>
-                    <input type="text" id="mailTier" placeholder="all tiers (e.g. gold)" />
+                    <select id="mailTier">
+                      <option value="">All tiers</option>
+                      <option value="silver">Silver</option>
+                      <option value="gold">Gold</option>
+                      <option value="platinum">Platinum</option>
+                    </select>
                   </div>
                   <div class="vc-field" id="mailBirthdayDaysWrap" style="display:none">
                     <label for="mailBirthdayDays">Birthday within (days)</label>
                     <input type="number" id="mailBirthdayDays" min="1" max="60" value="14" />
-                  </div>
-                  <div class="vc-field">
-                    <label for="mailVoucherDef">Attach voucher (added to each recipient's wallet)</label>
-                    <select id="mailVoucherDef"><option value="">— no voucher —</option></select>
-                  </div>
-                  <div class="vc-field">
-                    <label for="mailVoucherValidDays">Voucher valid for (days)</label>
-                    <input type="number" id="mailVoucherValidDays" min="1" max="365" placeholder="no expiry" />
                   </div>
                 </div>
                 <p class="field-hint" id="mailAudienceCount" style="margin:10px 0 0"></p>
@@ -2542,8 +2538,33 @@ export class AdminDashboardController {
         <section id="data-import" class="tab-panel hidden">
           <div class="sheet">
             <div class="sheet-head"><h2>Import data</h2></div>
-            <div class="coming-soon">
-              Guided import wizard is pending. Backend is live via <code>POST /admin/import/preview/:kind</code> then <code>POST /admin/import/batches/:batchId/commit</code>. Recommended control pattern: template download, validation preview, explicit commit.
+            <div style="padding:16px 20px">
+              <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">
+                <div>
+                  <label for="imKind">What are you importing?</label>
+                  <select id="imKind">
+                    <option value="SALESPLAY_CUSTOMERS" selected>SalesPlay members (Back Office customer export)</option>
+                    <option value="CUSTOMER_MASTER">Members (app template)</option>
+                    <option value="LOYALTY_ADJUSTMENT">Points adjustments</option>
+                    <option value="WALLET_ADJUSTMENT">Wallet adjustments</option>
+                    <option value="VOUCHER_ASSIGNMENT">Voucher assignments</option>
+                    <option value="TAGS">Tags</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="imFile">File (.csv or .xlsx)</label>
+                  <input type="file" id="imFile" accept=".csv,.xlsx" />
+                </div>
+                <button type="button" class="btn-outline" id="imPreviewBtn">Preview</button>
+                <button type="button" class="btn-primary" id="imCommitBtn" disabled>Import</button>
+              </div>
+              <p class="field-hint" id="imKindHint" style="margin-top:10px">
+                Export customers from SalesPlay Back Office (Customers → Export) and upload the file as-is.
+                Each customer is matched to a member by phone: existing members get linked to their SalesPlay customer, and
+                customers who only registered at the till are created as members (not sent back to SalesPlay).
+                After importing, their past in-store receipts are linked and the purchase points they missed are awarded.
+              </p>
+              <div id="imResult" style="margin-top:12px;font-size:13px"></div>
             </div>
           </div>
         </section>
@@ -2566,6 +2587,7 @@ export class AdminDashboardController {
             <div style="padding:16px 20px">
               <p class="muted-hint" style="margin-top:0">Templates are downloaded through authenticated API calls to avoid exposing data tooling without authorization.</p>
               <div class="sheet-actions" style="display:flex;gap:8px;flex-wrap:wrap">
+                <button type="button" class="btn-outline template-dl-btn" data-kind="SALESPLAY_CUSTOMERS">SalesPlay members (example columns)</button>
                 <button type="button" class="btn-outline template-dl-btn" data-kind="CUSTOMER_MASTER">Customers template</button>
                 <button type="button" class="btn-outline template-dl-btn" data-kind="WALLET_ADJUSTMENT">Wallet adjustments template</button>
                 <button type="button" class="btn-outline template-dl-btn" data-kind="LOYALTY_ADJUSTMENT">Loyalty adjustments template</button>
@@ -3037,7 +3059,12 @@ export class AdminDashboardController {
                 <div class="sa-kpi-card">
                   <div class="sa-kpi-card-title">Last pull</div>
                   <div class="sa-kpi-card-value" id="fsValPull" style="font-size:18px">—</div>
-                  <div class="sa-kpi-card-delta">backfill / reconciliation</div>
+                  <div class="sa-kpi-card-delta" id="fsPullDetail">backfill / reconciliation</div>
+                </div>
+                <div class="sa-kpi-card">
+                  <div class="sa-kpi-card-title">Scheduled pull</div>
+                  <div class="sa-kpi-card-value" id="fsValSchedule" style="font-size:18px">—</div>
+                  <div class="sa-kpi-card-delta" id="fsScheduleDetail">—</div>
                 </div>
                 <div class="sa-kpi-card">
                   <div class="sa-kpi-card-title">Receipts today (MYT)</div>
@@ -3056,6 +3083,40 @@ export class AdminDashboardController {
               </p>
               <p class="field-hint" id="fsResult" style="padding:0 16px 16px;margin:0"></p>
             </div>
+            <div class="sa-export-block sa-panel">
+              <div class="sa-export-head">
+                <h3>Link receipts to members</h3>
+                <div style="display:flex;gap:8px">
+                  <button type="button" class="btn-outline" id="fsRelinkPreviewBtn">Preview</button>
+                  <button type="button" class="btn-primary" id="fsRelinkApplyBtn" disabled>Link &amp; award points</button>
+                </div>
+              </div>
+              <p class="muted-hint" style="margin:0 16px 8px;font-size:13px">
+                In-store receipts are shown in a member's purchase history (and earn points) only when they are linked to that member.
+                Receipts stored before the member's SalesPlay customer id was known stay unlinked. <strong>Preview</strong> shows what can be linked now;
+                <strong>Link &amp; award points</strong> links them and gives the purchase points they missed (never twice for the same receipt).
+              </p>
+              <div id="fsRelinkResult" style="padding:0 16px 16px;font-size:13px"></div>
+            </div>
+          </div>
+        </section>
+
+        <section id="settings-menu" class="tab-panel hidden">
+          <div class="sheet">
+            <div class="sheet-head">
+              <h2>Menu visibility</h2>
+              <div class="sheet-actions">
+                <button type="button" class="btn-outline" id="mvResetBtn">Reset to default</button>
+                <button type="button" class="btn-primary" id="mvSaveBtn">Save</button>
+              </div>
+            </div>
+            <div style="padding:12px 20px 0 20px;color:#64748b;font-size:13px">
+              Tick the menu items to show in the sidebar. Unticked items are hidden for every admin.
+              Every item is yours to choose — only this screen stays visible, so the menu can always be changed back.
+              Locked out anyway? Open the dashboard with <code>?menu=all</code> to reveal everything for one visit.
+              <p class="field-hint" id="mvStatus" style="margin:8px 0 0 0"></p>
+            </div>
+            <div class="mv-grid" id="mvGroups"></div>
           </div>
         </section>
 
@@ -3082,9 +3143,29 @@ export class AdminDashboardController {
           </div>
 
           <div class="sheet" style="margin-top:16px">
-            <div class="sheet-head"><h2>System config</h2></div>
-            <div class="coming-soon">
-              System configuration (feature flags and sensitive runtime settings) should be read-only by default, with explicit privileged edit mode and full audit logging for each change.
+            <div class="sheet-head">
+              <h2>Payments test mode</h2>
+              <div class="sheet-actions">
+                <button type="button" class="btn-primary" id="demoModeSaveBtn">Save</button>
+              </div>
+            </div>
+            <div style="padding:12px 20px;max-width:560px">
+              <p class="field-hint" style="margin-top:0">
+                For staff training/rehearsal only. When ON, every shop checkout on this server skips
+                Xendit/TNG and completes as a dummy payment instead &mdash; for <strong>all customers</strong>,
+                not just staff. The order still gets a pickup QR, staff still scan it to collect, and
+                points are still awarded automatically.
+              </p>
+              <div style="padding:10px 12px;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;font-size:13px;color:#991b1b;margin-bottom:12px">
+                <strong>Never enable this in production.</strong> It disables real payment collection for everyone.
+              </div>
+              <label for="demoModeSelect">Mode</label>
+              <select id="demoModeSelect" style="max-width:280px">
+                <option value="true">On &mdash; force test mode</option>
+                <option value="false">Off &mdash; force real payments</option>
+                <option value="null">Use server default (.env)</option>
+              </select>
+              <p class="field-hint" id="demoModeResult" style="margin-top:10px"></p>
             </div>
           </div>
         </section>
@@ -3171,6 +3252,83 @@ export class AdminDashboardController {
               </div>
             </div>
           </div>
+          <div class="sheet" style="margin-top:16px">
+            <div class="sheet-head">
+              <h2>Sync with SalesPlay POS</h2>
+              <div class="sheet-actions">
+                <button type="button" class="btn-outline" id="spSyncPreviewBtn">Preview sync</button>
+                <button type="button" class="btn-primary" id="spSyncApplyBtn">Apply sync</button>
+              </div>
+            </div>
+            <div style="padding:16px 20px;max-width:1100px">
+              <p class="field-hint" style="margin-top:0">
+                Matches every item in the SalesPlay <strong>Product list</strong> export to a product in this catalog and stores its POS product code.
+                That code is what online orders are pushed to SalesPlay with, and what folds in-store receipts onto the same product in Finance reports —
+                so anything left unmatched below will not add up across the two channels.
+              </p>
+              <div class="form-section" style="padding:12px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px">
+                <label for="spCsvFile"><strong>SalesPlay product list (CSV)</strong></label>
+                <p class="field-hint" id="spCsvFileHint" style="margin:6px 0 10px">Checking…</p>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                  <input type="file" id="spCsvFile" accept=".csv,text/csv" />
+                  <button type="button" class="btn-outline" id="spCsvSaveBtn">Upload to server</button>
+                </div>
+                <p class="field-hint" style="margin:8px 0 0">SalesPlay Back Office → Products → Export. The file is kept on the server, so you only re-upload it when the POS product list changes.</p>
+                <p class="field-hint" id="spCsvSaveResult"></p>
+              </div>
+              <div class="form-section">
+                <label>SalesPlay categories to sync</label>
+                <p class="field-hint" style="margin:4px 0 8px">Delivery charges, GrabFood mirror items, bento and the misc drawer are off by default — they are till bookkeeping, not storefront products.</p>
+                <div id="spCategoryList" style="display:flex;flex-wrap:wrap;gap:10px 18px;font-size:13px">
+                  <span class="field-hint">Run Preview sync to list the categories in your export.</span>
+                </div>
+              </div>
+              <div class="form-section">
+                <label><input type="checkbox" id="spOptCodes" style="width:auto;margin-right:8px" checked /> Store the SalesPlay product code on every matched product</label>
+                <label style="margin-top:6px"><input type="checkbox" id="spOptPrices" style="width:auto;margin-right:8px" /> Also copy SalesPlay prices into the app <span class="field-hint" style="display:inline">(prices you edited by hand are kept)</span></label>
+                <label style="margin-top:6px"><input type="checkbox" id="spOptNewVariants" style="width:auto;margin-right:8px" /> Add sizes SalesPlay sells that this product is missing (e.g. a slice)</label>
+                <label style="margin-top:6px"><input type="checkbox" id="spOptNewProducts" style="width:auto;margin-right:8px" /> Create products SalesPlay sells that the app does not have <span class="field-hint" style="display:inline">(added hidden, with no photo — publish them yourself)</span></label>
+              </div>
+              <div class="form-section">
+                <label for="spOptMissing">App products SalesPlay does not sell</label>
+                <select id="spOptMissing" style="max-width:420px">
+                  <option value="keep" selected>Leave them alone</option>
+                  <option value="hide">Hide them from the storefront</option>
+                  <option value="delete">Delete them from the catalog</option>
+                </select>
+                <p class="field-hint" style="margin:6px 0 0">Deleting is permanent and takes the product's uploaded photos with it. Past orders are unaffected — they keep their own copy of what was bought. A product is only ever removed when <em>none</em> of its sizes match, it is not an open order, and it does not look like the same thing under a different till name; anything doubtful is listed below with the reason instead.</p>
+              </div>
+              <div style="padding:10px 12px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;font-size:13px;color:#92400e;margin-bottom:12px">
+                Run <strong>Sync from moja-sites</strong> first if you use both. It also writes prices, so whichever you run last wins.
+              </div>
+              <p class="field-hint" id="spSyncResult"></p>
+              <div id="spSyncSummary" style="display:none;margin:12px 0;padding:12px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font-size:13px"></div>
+              <div id="spSyncTables" style="display:none">
+                <h3 style="font-size:14px;margin:18px 0 6px">Matched <span class="field-hint" style="display:inline;font-weight:400" id="spMatchedCount"></span></h3>
+                <div class="table-wrap">
+                  <table class="data">
+                    <thead><tr><th>SalesPlay item</th><th style="width:130px">Code</th><th>App product</th><th style="width:150px">Code change</th><th style="width:160px">Price</th></tr></thead>
+                    <tbody id="spMatchedBody"></tbody>
+                  </table>
+                </div>
+                <h3 style="font-size:14px;margin:18px 0 6px">In SalesPlay, not in the app <span class="field-hint" style="display:inline;font-weight:400" id="spCsvOnlyCount"></span></h3>
+                <p class="field-hint" style="margin:0 0 8px">Use the last column when the same product is named differently on the till — the code is written onto that product when you apply, and it will match on its own from then on.</p>
+                <div class="table-wrap">
+                  <table class="data">
+                    <thead><tr><th>SalesPlay item</th><th style="width:130px">Code</th><th style="width:120px">Category</th><th style="width:110px">Price</th><th>What happens</th><th style="width:280px">Map to app product</th></tr></thead>
+                    <tbody id="spCsvOnlyBody"></tbody>
+                  </table>
+                </div>
+                <h3 style="font-size:14px;margin:18px 0 6px">In the app, not in SalesPlay <span class="field-hint" style="display:inline;font-weight:400" id="spCatalogOnlyCount"></span></h3>
+                <div class="table-wrap">
+                  <table class="data">
+                    <thead><tr><th>App product</th><th style="width:130px">Mapped code</th><th style="width:140px">Why</th><th>What happens</th></tr></thead>
+                    <tbody id="spCatalogOnlyBody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
           <div id="scModalBackdrop" class="modal-backdrop hidden" aria-hidden="true"></div>
           <div id="scModal" class="modal-panel hidden" role="dialog" aria-modal="true" aria-labelledby="scModalTitle" style="width:min(760px, calc(100vw - 24px))">
             <div class="modal-head">
@@ -3191,8 +3349,19 @@ export class AdminDashboardController {
                     <option value="cake_slices">cake_slices</option>
                     <option value="drinks">drinks</option>
                     <option value="specials">specials</option>
+                    <option value="cookies">cookies</option>
                   </select>
                 </div>
+              </div>
+              <div class="form-section"><label for="scShopFilter">Shop filter (member app)</label>
+                <select id="scShopFilter">
+                  <option value="">Automatic</option>
+                  <option value="cheesecake">Cheesecake</option>
+                  <option value="cream_cake">Cream Cake</option>
+                  <option value="cookies">Cookies</option>
+                  <option value="drinks">Drinks</option>
+                </select>
+                <p class="field-hint" id="scShopFilterHint">Which filter chip this product appears under in the member app's shop.</p>
               </div>
               <div class="form-section"><label for="scShort">Short description</label><input type="text" id="scShort" /></div>
               <div class="form-section"><label for="scDesc">Description</label><textarea id="scDesc"></textarea></div>
@@ -3982,7 +4151,7 @@ export class AdminDashboardController {
   </div>
 
   <div id="editMemberBackdrop" class="modal-backdrop hidden" aria-hidden="true"></div>
-  <div id="editMemberModal" class="modal-panel hidden" role="dialog" aria-modal="true" aria-labelledby="editMemberTitle">
+  <div id="editMemberModal" class="modal-panel hidden" role="dialog" aria-modal="true" aria-labelledby="editMemberTitle" style="width:min(880px, calc(100vw - 24px))">
     <div class="modal-head">
       <h2 id="editMemberTitle">Edit member</h2>
       <button type="button" class="icon-btn" id="editMemberClose" aria-label="Close" style="margin:0">&times;</button>
@@ -4023,8 +4192,10 @@ export class AdminDashboardController {
           </div>
         </div>
         <div class="form-section" style="margin-top:8px">
-          <label>Recent orders (stored)</label>
-          <div id="emOrdersWrap" class="muted-box" style="max-height:200px;overflow:auto;margin-top:6px">—</div>
+          <label>Purchase history &amp; points</label>
+          <p class="field-hint" style="margin-top:0">In-store (SalesPlay) and online purchases with the points each one earned. <strong>Missing</strong> = an eligible purchase got no points; <strong>Check</strong> = the points are not what the earn rule gives (RM × rate × tier 1× / 1.5× / 2×).</p>
+          <div id="emPurchaseSummary" style="margin-top:6px;font-size:13px"></div>
+          <div id="emOrdersWrap" class="muted-box" style="max-height:360px;overflow:auto;margin-top:6px">—</div>
         </div>
         <div class="form-section">
           <label for="emPhone">Phone (E.164)</label>
@@ -4071,7 +4242,7 @@ export class AdminDashboardController {
         <div class="form-row-2">
           <div class="form-section">
             <label for="emMemberTier">Member tier</label>
-            <input type="text" id="emMemberTier" maxlength="64" />
+            <input type="text" id="emMemberTier" readonly title="Set automatically from the points balance" />
           </div>
           <div class="form-section">
             <label for="emSignupSource">Signup source</label>
@@ -4149,6 +4320,7 @@ export class AdminDashboardController {
       'reports-customers', 'reports-sales',
       'finance-overview', 'finance-transactions', 'finance-daily', 'finance-sync',
       'settings-system', 'settings-shopping-catalog', 'settings-shop-layout', 'settings-popular-items', 'settings-home-ads',
+      'settings-menu',
       'audit', 'audit-logins',
     ];
     let hiddenViews = new Set();
@@ -4228,6 +4400,7 @@ export class AdminDashboardController {
       'settings-shop-layout': '<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/>',
       'settings-popular-items': '<polygon points="12 2 15 9 22 9.3 17 14 19 21 12 17 5 21 7 14 2 9.3 9 9 12 2"/>',
       'settings-home-ads': '<rect x="3" y="7" width="18" height="10" rx="2"/><circle cx="9" cy="12" r="1.5"/><circle cx="15" cy="12" r="1.5"/>',
+      'settings-menu': '<line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/>',
       audit: iconAudit,
       'audit-logins': '<path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/>',
     };
@@ -4279,6 +4452,7 @@ export class AdminDashboardController {
       'settings-shop-layout': 'Settings · Shop layout',
       'settings-popular-items': 'Settings · Popular items',
       'settings-home-ads': 'Settings · Home ad carousel',
+      'settings-menu': 'Settings · Menu visibility',
       audit: 'Audit · Audit logs',
       'audit-logins': 'Audit · Admin login logs',
     };
@@ -4296,6 +4470,8 @@ export class AdminDashboardController {
     let saChartMetric = 'gmv';
 
     const fmt = (value) => value === null || value === undefined || value === '' ? '-' : value;
+    const TIER_LABELS = { silver: 'Silver · 1×', gold: 'Gold · 1.5×', platinum: 'Platinum · 2×' };
+    const tierFmt = (tier) => TIER_LABELS[String(tier || '').toLowerCase()] || fmt(tier);
     const moneyFromCents = (cents) => {
       const n = Number(cents);
       if (!Number.isFinite(n)) return '-';
@@ -4846,7 +5022,9 @@ export class AdminDashboardController {
 
     const savedKey = localStorage.getItem('moja_admin_api_key');
     if (savedKey) apiKeyInput.value = savedKey;
-    let currentAuthMode = localStorage.getItem('moja_admin_auth_mode') || (localStorage.getItem('moja_admin_jwt') ? 'jwt' : 'key');
+    // Email + password only, the same admin account as admin-web and the ops
+    // screens. A saved API key from before is no longer used to sign in.
+    let currentAuthMode = 'jwt';
     let isConnected = false;
 
     function setLoginStatus(message, ok) {
@@ -4865,17 +5043,15 @@ export class AdminDashboardController {
       }
     }
 
-    function setAuthTab(mode) {
-      currentAuthMode = mode === 'jwt' ? 'jwt' : 'key';
+    function setAuthTab() {
+      currentAuthMode = 'jwt';
       localStorage.setItem('moja_admin_auth_mode', currentAuthMode);
       const jwt = currentAuthMode === 'jwt';
       authKeyPanel.classList.toggle('hidden', jwt);
       authJwtPanel.classList.toggle('hidden', !jwt);
       authTabKey.classList.toggle('active', !jwt);
       authTabJwt.classList.toggle('active', jwt);
-      authHelpText.textContent = jwt
-        ? 'Sign in with admin credentials to issue a JWT token.'
-        : 'Use an API key for service-to-service access.';
+      authHelpText.textContent = 'Sign in with your admin email and password — the same account as admin-web and the ops screens.';
       if (loginSubmitBtn) loginSubmitBtn.textContent = jwt ? 'Sign in' : 'Sign in with API key';
     }
     setAuthTab(currentAuthMode);
@@ -4919,6 +5095,7 @@ export class AdminDashboardController {
           }
           if (!data.accessToken) throw new Error('Login response missing accessToken');
           localStorage.setItem('moja_admin_jwt', data.accessToken);
+          lastSessionRefreshAt = Date.now();
           adminPassword.value = '';
           await loadAll();
           showDashboard(true);
@@ -4963,17 +5140,81 @@ export class AdminDashboardController {
       }
       setLoginStatus('Verifying saved session…', true);
       loginSubmitBtn.disabled = true;
+      // Extend the saved session first so a token near its TTL is renewed
+      // before the dashboard loads. Only a real 401 sends the user to login.
+      const refreshed = await refreshAdminSession();
+      if (refreshed === 'expired') {
+        loginSubmitBtn.disabled = false;
+        return;
+      }
       try {
         await loadAll();
         showDashboard(true);
         setLoginStatus('');
-      } catch (_) {
-        showDashboard(false);
-        setLoginStatus('Session expired or invalid. Sign in again.');
+      } catch (err) {
+        const msg = (err && err.message) || String(err);
+        if (msg.indexOf('session has expired') !== -1 || msg.indexOf('(401)') !== -1) {
+          endAdminSession('Session expired or invalid. Sign in again.');
+        } else {
+          // API unreachable (e.g. mid-deploy): keep the session and the
+          // dashboard; "Refresh data" retries once the API is back.
+          showDashboard(true);
+        }
       } finally {
         loginSubmitBtn.disabled = false;
       }
     }
+
+    // ── Sliding admin session ────────────────────────────────────────────
+    // The JWT is swapped for a fresh one on open, every 30 minutes, and when
+    // the tab comes back into view, so an admin who keeps using the
+    // dashboard is never logged out by the token TTL.
+    const SESSION_REFRESH_MS = 30 * 60 * 1000;
+    let lastSessionRefreshAt = 0;
+
+    function endAdminSession(message) {
+      localStorage.removeItem('moja_admin_jwt');
+      isConnected = false;
+      updateConnectionUi();
+      showDashboard(false);
+      setLoginStatus(message);
+    }
+
+    /** Returns 'ok' | 'expired' | 'skipped' (no token, or API unreachable). */
+    async function refreshAdminSession() {
+      const t = localStorage.getItem('moja_admin_jwt');
+      if (!t) return 'skipped';
+      try {
+        const res = await fetch('/admin/auth/refresh', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + t },
+        });
+        if (res.status === 401) {
+          endAdminSession('Session expired or invalid. Sign in again.');
+          return 'expired';
+        }
+        if (!res.ok) return 'skipped';
+        const data = await res.json();
+        if (data && data.accessToken) {
+          localStorage.setItem('moja_admin_jwt', data.accessToken);
+          lastSessionRefreshAt = Date.now();
+          return 'ok';
+        }
+      } catch (_) {
+        // Network blip — keep the current token and try again later.
+      }
+      return 'skipped';
+    }
+
+    function refreshAdminSessionIfDue() {
+      if (Date.now() - lastSessionRefreshAt < SESSION_REFRESH_MS) return;
+      refreshAdminSession().catch(function () {});
+    }
+    setInterval(refreshAdminSessionIfDue, 5 * 60 * 1000);
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible') refreshAdminSessionIfDue();
+    });
+    window.addEventListener('focus', refreshAdminSessionIfDue);
     updateConnectionUi();
 
     function getAuthHeaders() {
@@ -5099,10 +5340,14 @@ export class AdminDashboardController {
         api('/admin/customers/' + encodeURIComponent(id) + '/orders').catch(function () {
           return [];
         }),
+        api('/admin/customers/' + encodeURIComponent(id) + '/purchase-history?limit=100').catch(function () {
+          return null;
+        }),
       ])
         .then(function (pair) {
           const c = pair[0];
           const orders = pair[1];
+          const purchaseHistory = pair[2];
           editMemberInitial = c;
           document.getElementById('emId').value = c.id || id;
           document.getElementById('emUpdatedAt').value = dateFmt(c.updatedAt);
@@ -5144,7 +5389,7 @@ export class AdminDashboardController {
           } else {
             document.getElementById('emBirthday').value = '';
           }
-          document.getElementById('emMemberTier').value = c.memberTier || '';
+          document.getElementById('emMemberTier').value = tierFmt(c.memberTier);
           document.getElementById('emSignupSource').value = c.signupSource || '';
           document.getElementById('emGender').value = c.gender || '';
           document.getElementById('emPreferredStore').value = c.preferredStore || '';
@@ -5187,6 +5432,7 @@ export class AdminDashboardController {
                 '</tbody></table>';
             }
           }
+          renderPurchaseHistory(purchaseHistory);
           document.getElementById('editMemberBackdrop').classList.remove('hidden');
           document.getElementById('editMemberModal').classList.remove('hidden');
           statusPanel.textContent =
@@ -5196,6 +5442,120 @@ export class AdminDashboardController {
           statusPanel.textContent = e.message || String(e);
         });
     }
+
+    // ── Member purchase history & points check ──────────────────────────
+    function phEsc(s) {
+      return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+    const PH_CHECK = {
+      ok: ['ok', 'OK'],
+      missing: ['warn', 'Missing'],
+      mismatch: ['warn', 'Check'],
+      reversed: ['neutral', 'Reversed'],
+      not_eligible: ['neutral', 'No points'],
+    };
+
+    /** Replaces the stored-orders box with purchases + points; null keeps the old view. */
+    function renderPurchaseHistory(h) {
+      const sumEl = document.getElementById('emPurchaseSummary');
+      const wrap = document.getElementById('emOrdersWrap');
+      if (sumEl) sumEl.innerHTML = '';
+      if (!h || !wrap) return;
+      const s = h.summary || {};
+      const l = s.ledger || {};
+      const flags = (s.missing || 0) + (s.mismatch || 0);
+      if (sumEl) {
+        sumEl.innerHTML =
+          '<div style="display:flex;flex-wrap:wrap;gap:6px 16px">' +
+          '<span><strong>' + phEsc(s.purchases || 0) + '</strong> purchases · RM ' + moneyFromCents(s.spendCents || 0) + '</span>' +
+          '<span><strong>' + phEsc(s.pointsFromPurchases || 0) + '</strong> pts from these purchases</span>' +
+          (flags
+            ? '<span class="pill warn">' + phEsc(s.missing || 0) + ' missing · ' + phEsc(s.mismatch || 0) + ' to check</span>'
+            : '<span class="pill ok">All points aligned</span>') +
+          '</div>' +
+          '<div class="field-hint" style="margin-top:4px">Balance <strong>' + phEsc(l.balance || 0) + '</strong> pts = ' +
+          phEsc(l.purchases || 0) + ' purchases ' +
+          (l.redemptions < 0 ? '− ' + phEsc(-l.redemptions) : '+ ' + phEsc(l.redemptions || 0)) + ' redemptions ' +
+          (l.reversals < 0 ? '− ' + phEsc(-l.reversals) : '+ ' + phEsc(l.reversals || 0)) + ' reversals ' +
+          (l.other < 0 ? '− ' + phEsc(-l.other) : '+ ' + phEsc(l.other || 0)) + ' other (backfill, campaigns, adjustments) · rate ' +
+          phEsc(h.pointsPerRm) + ' pt/RM</div>';
+      }
+      const rows = Array.isArray(h.purchases) ? h.purchases : [];
+      if (!rows.length) {
+        wrap.textContent = 'No purchases recorded for this member yet.';
+        return;
+      }
+      wrap.innerHTML =
+        '<table class="data mk-mini-table" style="width:100%"><thead><tr>' +
+        '<th>When</th><th>Where</th><th>Ref</th><th>Items</th><th style="text-align:right">Amount (RM)</th>' +
+        '<th style="text-align:right">Points</th><th>Points check</th></tr></thead><tbody>' +
+        rows.map(function (p) {
+          const items = (p.items || []).map(function (i) {
+            return phEsc(i.name) + ' ×' + phEsc(i.qty);
+          }).join('<br>') || '<span class="field-hint">—</span>';
+          const chk = PH_CHECK[p.check] || ['neutral', p.check];
+          var pts = '<strong>' + phEsc(p.pointsEarned) + '</strong>';
+          if (p.pointsRedeemed) pts += '<br><span class="field-hint">−' + phEsc(p.pointsRedeemed) + ' redeemed</span>';
+          if (p.pointsReversed) pts += '<br><span class="field-hint">' + phEsc(p.pointsReversed) + ' reversed</span>';
+          var detail = [];
+          if (p.check === 'missing' || p.check === 'mismatch') detail.push('Expected ' + phEsc(p.basePoints) + ' pts at 1× (more for Gold / Platinum)');
+          if (p.note) detail.push(phEsc(p.note));
+          if (p.refunded) detail.push('Refunded');
+          var ids = Array.isArray(p.reversibleEntryIds) ? p.reversibleEntryIds : [];
+          var reverseBtn = ids.length
+            ? '<div style="margin-top:6px"><button type="button" class="btn-outline ph-reverse-btn" style="padding:3px 8px;font-size:12px;white-space:nowrap" data-entry-ids="' +
+              phEsc(ids.join(',')) + '" data-label="' + phEsc((p.channel === 'in_store' ? 'receipt ' : 'order ') + p.reference) +
+              '" data-points="' + phEsc(p.pointsEarned + (p.pointsReversed || 0)) + '">Reverse points</button></div>'
+            : '';
+          return (
+            '<tr' + (p.check === 'missing' || p.check === 'mismatch' ? ' style="background:#fffbeb"' : '') + '>' +
+            '<td style="white-space:nowrap">' + dateFmt(p.occurredAt) + '</td>' +
+            '<td>' + (p.channel === 'in_store' ? 'In-store' : 'Online') + '</td>' +
+            '<td>' + phEsc(p.reference) + '</td>' +
+            '<td style="min-width:160px">' + items + '</td>' +
+            '<td style="text-align:right">' + moneyFromCents(p.amountCents) + '</td>' +
+            '<td style="text-align:right">' + pts + '</td>' +
+            '<td><span class="pill ' + chk[0] + '">' + phEsc(chk[1]) + '</span>' +
+            (detail.length ? '<div class="field-hint" style="margin-top:4px">' + detail.join('<br>') + '</div>' : '') +
+            reverseBtn +
+            '</td></tr>'
+          );
+        }).join('') +
+        '</tbody></table>';
+    }
+
+    /** Undo points wrongly credited for one purchase, from the member pop-up. */
+    async function phReversePurchasePoints(btn) {
+      var ids = String(btn.getAttribute('data-entry-ids') || '').split(',').filter(Boolean);
+      var memberId = document.getElementById('emId').value;
+      var sumEl = document.getElementById('emPurchaseSummary');
+      if (!ids.length || !memberId) return;
+      var label = btn.getAttribute('data-label') || 'this purchase';
+      var points = btn.getAttribute('data-points') || '';
+      var reason = window.prompt('Reason for reversing ' + points + ' pts on ' + label + ' (required, min 3 characters):', 'Points credited in error');
+      if (reason === null) return;
+      reason = reason.trim();
+      if (reason.length < 3) { window.alert('A reason of at least 3 characters is required.'); return; }
+      if (!window.confirm('Reverse ' + points + ' pts on ' + label + '? This subtracts the points from the member. The original entry is kept for the audit trail.')) return;
+      btn.disabled = true;
+      try {
+        for (var i = 0; i < ids.length; i += 1) {
+          await apiPost('/admin/loyalty-ledger/' + encodeURIComponent(ids[i]) + '/reverse', { reason: reason });
+        }
+        renderPurchaseHistory(await api('/admin/customers/' + encodeURIComponent(memberId) + '/purchase-history?limit=100'));
+        if (sumEl) sumEl.insertAdjacentHTML('afterbegin', '<p class="field-hint" style="color:#047857;margin:0 0 4px">Reversed ' + phEsc(points) + ' pts on ' + phEsc(label) + '.</p>');
+      } catch (e) {
+        btn.disabled = false;
+        window.alert('Could not reverse: ' + (e.message || String(e)));
+      }
+    }
+    var emOrdersWrapEl = document.getElementById('emOrdersWrap');
+    if (emOrdersWrapEl) emOrdersWrapEl.addEventListener('click', function (ev) {
+      var b = ev.target && ev.target.closest ? ev.target.closest('.ph-reverse-btn') : null;
+      if (b) phReversePurchasePoints(b);
+    });
 
     async function saveEditMember() {
       const id = document.getElementById('emId').value;
@@ -5212,7 +5572,6 @@ export class AdminDashboardController {
         gender: document.getElementById('emGender').value.trim(),
         preferredStore: document.getElementById('emPreferredStore').value.trim(),
         signupSource: document.getElementById('emSignupSource').value.trim(),
-        memberTier: document.getElementById('emMemberTier').value.trim(),
         marketingConsent: document.getElementById('emMarketingConsent').checked,
         notes: document.getElementById('emNotes').value,
         tags,
@@ -5376,7 +5735,7 @@ export class AdminDashboardController {
         '</td><td>' +
         fmt(c.email) +
         '</td><td>' +
-        fmt(c.memberTier) +
+        tierFmt(c.memberTier) +
         '</td><td>' +
         fmt(c.signupSource) +
         '</td><td>' +
@@ -5938,7 +6297,7 @@ export class AdminDashboardController {
       document.getElementById('cpvTotalCount').textContent = fmt(data.summary?.uniquePriorityAudience);
 
       const rows = (data.guests || []).map((g) =>
-        '<tr><td>' + fmt(g.phoneE164) + '</td><td>' + fmt(g.displayName) + '</td><td>' + fmt(g.memberTier) + '</td><td>' +
+        '<tr><td>' + fmt(g.phoneE164) + '</td><td>' + fmt(g.displayName) + '</td><td>' + tierFmt(g.memberTier) + '</td><td>' +
         (g.isBirthdayToday ? statusPill('YES') : statusPill('NO')) + '</td><td>' +
         (g.isNotReturning ? statusPill('YES') : statusPill('NO')) + '</td><td>' + fmt(g.daysSinceLastSeen) + '</td><td>' +
         dateFmt(g.lastLoginAt) + '</td></tr>'
@@ -7347,6 +7706,38 @@ export class AdminDashboardController {
       }
     }
 
+    function demoModeStatusText(state) {
+      var source = state.override !== null ? 'admin override' : 'server .env default';
+      return 'Currently ' + (state.effective ? 'ON' : 'OFF') + ' (' + source + ').';
+    }
+    async function loadDemoModeSetting() {
+      var sel = document.getElementById('demoModeSelect');
+      var out = document.getElementById('demoModeResult');
+      if (!sel) return;
+      try {
+        var state = await api('/admin/payments/demo-mode');
+        sel.value = state.override === null ? 'null' : String(state.override);
+        if (out) out.textContent = demoModeStatusText(state);
+      } catch (e) {
+        if (out) out.textContent = e.message || String(e);
+      }
+    }
+    async function saveDemoModeSetting() {
+      var sel = document.getElementById('demoModeSelect');
+      var out = document.getElementById('demoModeResult');
+      if (!sel) return;
+      var raw = sel.value;
+      var enabled = raw === 'null' ? null : raw === 'true';
+      if (out) out.textContent = 'Saving…';
+      try {
+        var state = await apiPut('/admin/payments/demo-mode', { enabled: enabled });
+        sel.value = state.override === null ? 'null' : String(state.override);
+        if (out) out.textContent = 'Saved. ' + demoModeStatusText(state);
+      } catch (e) {
+        if (out) out.textContent = e.message || String(e);
+      }
+    }
+
     var scTableState = { sortKey: null, sortDir: 'asc', filters: { name: '', category: '', price: '', sort: '', visible: '' } };
     function scPriceNumeric(p) {
       if (Array.isArray(p.variants) && p.variants.length) {
@@ -7637,6 +8028,339 @@ export class AdminDashboardController {
           (result.layoutUpdated ? ', layout synced.' : '.');
       }
       await loadShopCatalog();
+    }
+
+    // --- Sync with SalesPlay POS (product-list CSV) --------------------------
+
+    var lastSpSyncPlan = null;
+    /** Category name -> included. Null until the first preview fills it in. */
+    var spCategoryChoice = null;
+    /** Category names in render order; the checkboxes carry an index into this. */
+    var spCategoryNames = [];
+    /** SalesPlay code -> { productId, variantLabel } chosen by hand in the table below. */
+    var spAssignments = {};
+    /** Every catalog product/variant the admin can map a code onto, by index. */
+    var spUnitOptions = [];
+
+    /** Flattens the catalog into one entry per sellable unit, for the mapping dropdowns. */
+    function spBuildUnitOptions() {
+      spUnitOptions = [];
+      (lastShopCatalogProducts || []).forEach(function (p) {
+        var variants = p.variants || [];
+        if (!variants.length) {
+          spUnitOptions.push({ productId: p.id, variantLabel: null, label: p.name });
+          return;
+        }
+        variants.forEach(function (v) {
+          spUnitOptions.push({
+            productId: p.id,
+            variantLabel: v.label,
+            label: p.name + ' · ' + v.label,
+          });
+        });
+      });
+      spUnitOptions.sort(function (a, b) { return a.label.localeCompare(b.label); });
+    }
+
+    function spUnitSelect(code) {
+      var chosen = spAssignments[code];
+      var opts = ['<option value="">— not mapped —</option>'];
+      spUnitOptions.forEach(function (u, i) {
+        var selected = chosen && chosen.productId === u.productId &&
+          (chosen.variantLabel || null) === u.variantLabel;
+        opts.push('<option value="' + i + '"' + (selected ? ' selected' : '') + '>' + spEsc(u.label) + '</option>');
+      });
+      return '<select class="sp-assign" data-code="' + spEsc(code) + '" style="max-width:260px">' +
+        opts.join('') + '</select>';
+    }
+
+    /** Product and category names come from an uploaded file, so escape them. */
+    function spEsc(value) {
+      if (value === null || value === undefined || value === '') return '-';
+      return String(value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function spMoney(cents) {
+      if (cents == null) return '-';
+      return 'RM' + (cents / 100).toFixed(2);
+    }
+
+    function spTag(text, bg, fg) {
+      return '<span style="background:' + bg + ';color:' + fg +
+        ';border-radius:6px;padding:1px 6px;font-size:10px;font-weight:700">' + spEsc(text) + '</span>';
+    }
+
+    function spProductLabel(row) {
+      return '<strong>' + spEsc(row.productName) + '</strong>' +
+        (row.variantLabel ? ' <span style="color:#64748b">· ' + spEsc(row.variantLabel) + '</span>' : '') +
+        '<br/><span style="color:#64748b;font-size:12px">' + spEsc(row.productId) + '</span>';
+    }
+
+    function spCollectBody() {
+      var categories = spCategoryChoice
+        ? Object.keys(spCategoryChoice).filter(function (name) { return spCategoryChoice[name]; })
+        : undefined;
+      var assignments = Object.keys(spAssignments).map(function (code) {
+        return {
+          code: code,
+          productId: spAssignments[code].productId,
+          variantLabel: spAssignments[code].variantLabel,
+        };
+      });
+      return {
+        categories: categories,
+        assignments: assignments,
+        updateCodes: document.getElementById('spOptCodes').checked,
+        updatePrices: document.getElementById('spOptPrices').checked,
+        createMissingVariants: document.getElementById('spOptNewVariants').checked,
+        createMissingProducts: document.getElementById('spOptNewProducts').checked,
+        missingAction: document.getElementById('spOptMissing').value || 'keep',
+      };
+    }
+
+    async function spRefreshCsvHint() {
+      var hint = document.getElementById('spCsvFileHint');
+      if (!hint) return;
+      try {
+        var info = await api('/admin/shop-catalog/salesplay-csv/info');
+        if (info && info.exists) {
+          var when = info.uploadedAt ? ' · uploaded ' + new Date(info.uploadedAt).toLocaleString() : '';
+          hint.innerHTML = '<span style="color:#059669;font-weight:600">Ready</span> — ' +
+            fmt(info.rowCount) + ' POS items on file' + when;
+        } else {
+          hint.innerHTML = '<span style="color:#b45309;font-weight:600">Nothing uploaded yet</span> — export the product list from SalesPlay Back Office and upload it below.';
+        }
+      } catch (e) {
+        hint.textContent = e.message;
+      }
+    }
+
+    async function spSaveCsvFile() {
+      var out = document.getElementById('spCsvSaveResult');
+      var input = document.getElementById('spCsvFile');
+      var file = input && input.files && input.files[0];
+      if (!file) {
+        if (out) out.textContent = 'Choose the exported CSV first.';
+        return;
+      }
+      if (out) out.textContent = 'Uploading…';
+      var headers = Object.assign({}, getAuthHeaders());
+      delete headers['Content-Type'];
+      var fd = new FormData();
+      fd.append('file', file);
+      var res = await fetch('/admin/shop-catalog/salesplay-csv/file', {
+        method: 'POST',
+        headers: headers,
+        body: fd,
+      });
+      if (!res.ok) {
+        var txt = await res.text();
+        throw new Error('Upload failed (' + res.status + '): ' + txt);
+      }
+      var saved = await res.json();
+      if (input) input.value = '';
+      if (out) {
+        out.textContent = 'Uploaded ' + fmt(saved.rowCount) + ' POS items' +
+          (saved.skippedCount ? ' (' + fmt(saved.skippedCount) + ' unusable row(s) ignored)' : '') +
+          '. Now click Preview sync.';
+      }
+      // A new export can introduce categories, so let the next preview re-seed them.
+      spCategoryChoice = null;
+      await spRefreshCsvHint();
+    }
+
+    function spRenderCategories(categories) {
+      var wrap = document.getElementById('spCategoryList');
+      if (!wrap) return;
+      if (!spCategoryChoice) {
+        spCategoryChoice = {};
+        (categories || []).forEach(function (c) { spCategoryChoice[c.name] = c.included; });
+      }
+      spCategoryNames = (categories || []).map(function (c) { return c.name; });
+      wrap.innerHTML = (categories || []).map(function (c, i) {
+        return '<label style="display:inline-flex;align-items:center;gap:6px;font-weight:500">' +
+          '<input type="checkbox" class="sp-category" data-i="' + i + '" style="width:auto;margin:0"' +
+          (spCategoryChoice[c.name] ? ' checked' : '') + ' /> ' +
+          spEsc(c.name) + ' <span style="color:#94a3b8">(' + fmt(c.rowCount) + ')</span></label>';
+      }).join('') || '<span class="field-hint">No categories in this export.</span>';
+    }
+
+    function spRenderPlan(plan) {
+      lastSpSyncPlan = plan;
+      var summaryEl = document.getElementById('spSyncSummary');
+      var tables = document.getElementById('spSyncTables');
+      if (!summaryEl || !tables) return;
+      var s = plan.summary || {};
+
+      spRenderCategories(plan.categories);
+
+      summaryEl.style.display = 'block';
+      summaryEl.innerHTML =
+        '<strong>' + fmt(s.matched) + ' of ' + fmt(s.csvRowsInScope) + '</strong> POS items matched an app product' +
+        ' · <strong>' + fmt(s.codesToWrite) + '</strong> code(s) to write' +
+        (s.pricesToWrite ? ' · <strong>' + fmt(s.pricesToWrite) + '</strong> price(s) to update' : '') +
+        (s.pricesLocked ? ' · <span style="color:#92400e">' + fmt(s.pricesLocked) + ' price(s) kept (edited by hand)</span>' : '') +
+        (s.productsToCreate ? ' · <strong>' + fmt(s.productsToCreate) + '</strong> product(s) to create' : '') +
+        (s.variantsToCreate ? ' · <strong>' + fmt(s.variantsToCreate) + '</strong> size(s) to add' : '') +
+        (s.toHide ? ' · <span style="color:#b91c1c">' + fmt(s.toHide) + ' product(s) to hide</span>' : '') +
+        (s.toDelete ? ' · <span style="color:#b91c1c;font-weight:700">' + fmt(s.toDelete) + ' product(s) to DELETE</span>' : '') +
+        (s.removalBlocked ? ' · <span style="color:#92400e">' + fmt(s.removalBlocked) + ' kept for safety</span>' : '') +
+        '<br/><span style="color:#64748b">Unmatched: ' + fmt(s.csvOnly) + ' in SalesPlay, ' + fmt(s.catalogOnly) + ' in the app.' +
+        (s.matchedDisabled ? ' ' + fmt(s.matchedDisabled) + ' matched item(s) are disabled in SalesPlay but still live in the app.' : '') +
+        ((plan.skipped || []).length ? ' ' + fmt(plan.skipped.length) + ' CSV row(s) unusable.' : '') +
+        '</span>';
+
+      tables.style.display = 'block';
+
+      document.getElementById('spMatchedCount').textContent = '(' + fmt(s.matched) + ')';
+      document.getElementById('spMatchedBody').innerHTML = (plan.matched || []).map(function (m) {
+        var codeCell = m.codeAction === 'unchanged'
+          ? '<span style="color:#64748b">already set</span>'
+          : m.codeAction === 'replace'
+            ? spTag('REPLACES ' + m.currentCode, '#fef3c7', '#92400e')
+            : spTag('WILL SET', '#dcfce7', '#166534');
+        var priceCell = m.priceAction === 'unchanged'
+          ? '<span style="color:#64748b">' + spMoney(m.currentPriceCents) + '</span>'
+          : m.priceAction === 'locked'
+            ? '<span style="color:#92400e">' + spMoney(m.currentPriceCents) + ' (kept, POS says ' + spMoney(m.csvPriceCents) + ')</span>'
+            : spMoney(m.currentPriceCents) + ' → <strong>' + spMoney(m.csvPriceCents) + '</strong>';
+        return '<tr>' +
+          '<td>' + spEsc(m.csvName) + (m.enabled ? '' : ' ' + spTag('DISABLED IN POS', '#fee2e2', '#b91c1c')) +
+            '<br/><span style="color:#94a3b8;font-size:11px">matched by ' + spEsc(m.via) + '</span></td>' +
+          '<td><code>' + spEsc(m.code) + '</code></td>' +
+          '<td>' + spProductLabel(m) + '</td>' +
+          '<td>' + codeCell + '</td>' +
+          '<td>' + priceCell + '</td>' +
+        '</tr>';
+      }).join('') || '<tr><td colspan="5" style="color:#64748b">Nothing matched yet.</td></tr>';
+
+      spBuildUnitOptions();
+      document.getElementById('spCsvOnlyCount').textContent = '(' + fmt(s.csvOnly) + ')';
+      document.getElementById('spCsvOnlyBody').innerHTML = (plan.csvOnly || []).map(function (r) {
+        var what;
+        if (r.willCreate && r.kind === 'new-variant') {
+          what = spTag('ADD SIZE', '#dcfce7', '#166534') + ' to <strong>' + spEsc(r.suggestedProductName) + '</strong>';
+        } else if (r.willCreate) {
+          what = spTag('CREATE HIDDEN', '#dcfce7', '#166534') + ' new product';
+          if (r.suggestedProductName) {
+            // Same cake under a slightly different name would be a duplicate.
+            what += '<br/><span style="color:#b45309">Careful — this looks like <strong>' +
+              spEsc(r.suggestedProductName) + '</strong>. Map it instead if it is the same thing.</span>';
+          }
+        } else if (r.skipReason) {
+          what = '<span style="color:#b45309">Skipped — ' + spEsc(r.skipReason) + '</span>';
+        } else if (r.kind === 'new-variant') {
+          what = '<span style="color:#64748b">Looks like a missing size of <strong>' + spEsc(r.suggestedProductName) + '</strong> — tick "Add sizes" above.</span>';
+        } else if (r.suggestedProductName) {
+          what = '<span style="color:#64748b">Possibly <strong>' + spEsc(r.suggestedProductName) + '</strong> under another name — map it on the right.</span>';
+        } else {
+          what = '<span style="color:#64748b">Not in the app. Map it on the right, or tick "Create products" above.</span>';
+        }
+        return '<tr>' +
+          '<td>' + spEsc(r.csvName) + (r.enabled ? '' : ' ' + spTag('DISABLED', '#fee2e2', '#b91c1c')) + '</td>' +
+          '<td><code>' + spEsc(r.code) + '</code></td>' +
+          '<td>' + spEsc(r.category) + '</td>' +
+          '<td>' + spMoney(r.csvPriceCents) + '</td>' +
+          '<td>' + what + '</td>' +
+          '<td>' + spUnitSelect(r.code) + '</td>' +
+        '</tr>';
+      }).join('') || '<tr><td colspan="6" style="color:#059669">Every SalesPlay item in scope is in the app.</td></tr>';
+
+      document.getElementById('spCatalogOnlyCount').textContent = '(' + fmt(s.catalogOnly) + ')';
+      document.getElementById('spCatalogOnlyBody').innerHTML = (plan.catalogOnly || []).map(function (r) {
+        var why = r.reason === 'disabled'
+          ? 'Disabled in SalesPlay'
+          : r.reason === 'out-of-scope'
+            ? 'Its category is unticked above'
+            : 'No matching POS item';
+        var what;
+        if (r.action === 'delete') {
+          what = spTag('WILL DELETE', '#fee2e2', '#b91c1c') + ' permanently, with its photos';
+        } else if (r.action === 'hide') {
+          what = spTag('WILL HIDE', '#fee2e2', '#b91c1c') + ' from the storefront';
+        } else if (r.blockedReason) {
+          what = spTag('KEPT', '#fef3c7', '#92400e') + ' ' + spEsc(r.blockedReason);
+        } else if (r.currentCode) {
+          what = '<span style="color:#64748b">Left alone.</span>';
+        } else {
+          what = '<span style="color:#b45309">No POS code — in-store sales of this will not show up in reports.</span>';
+        }
+        return '<tr>' +
+          '<td>' + spProductLabel(r) + (r.isActive ? '' : ' ' + spTag('HIDDEN', '#f1f5f9', '#64748b')) + '</td>' +
+          '<td>' + (r.currentCode ? '<code>' + spEsc(r.currentCode) + '</code>' : '<span style="color:#94a3b8">-</span>') + '</td>' +
+          '<td>' + why + '</td>' +
+          '<td>' + what + '</td>' +
+        '</tr>';
+      }).join('') || '<tr><td colspan="4" style="color:#059669">Every app product maps to a SalesPlay item.</td></tr>';
+    }
+
+    async function spSyncPreview() {
+      var out = document.getElementById('spSyncResult');
+      if (out) out.textContent = 'Loading preview…';
+      var plan = await apiPost('/admin/shop-catalog/salesplay-csv/preview', spCollectBody());
+      spRenderPlan(plan);
+      if (out) out.textContent = 'Preview ready. Review the three tables, then click Apply sync.';
+    }
+
+    async function spSyncApply() {
+      var out = document.getElementById('spSyncResult');
+      if (!lastSpSyncPlan) {
+        if (out) out.textContent = 'Run Preview sync first.';
+        return;
+      }
+      var s = lastSpSyncPlan.summary || {};
+      var work = (s.codesToWrite || 0) + (s.pricesToWrite || 0) + (s.productsToCreate || 0) +
+        (s.variantsToCreate || 0) + (s.toHide || 0) + (s.toDelete || 0);
+      if (!work) {
+        if (out) out.textContent = 'Nothing to apply — the catalog already matches SalesPlay.';
+        return;
+      }
+      var parts = [];
+      if (s.codesToWrite) parts.push('set ' + s.codesToWrite + ' POS code(s)');
+      if (s.pricesToWrite) parts.push('change ' + s.pricesToWrite + ' price(s)');
+      if (s.variantsToCreate) parts.push('add ' + s.variantsToCreate + ' size(s)');
+      if (s.productsToCreate) parts.push('create ' + s.productsToCreate + ' hidden product(s)');
+      if (s.toHide) parts.push('hide ' + s.toHide + ' product(s)');
+      if (s.toDelete) parts.push('DELETE ' + s.toDelete + ' product(s)');
+      if (!window.confirm('Apply sync? This will ' + parts.join(', ') + '.')) return;
+
+      // Deleting is the one step with nothing to undo, so name what goes and
+      // make the admin type the count rather than click through twice.
+      if (s.toDelete) {
+        var names = [];
+        var seen = {};
+        (lastSpSyncPlan.catalogOnly || []).forEach(function (r) {
+          if (r.action === 'delete' && !seen[r.productId]) {
+            seen[r.productId] = true;
+            names.push('· ' + r.productName);
+          }
+        });
+        var typed = window.prompt(
+          'These ' + s.toDelete + ' product(s) will be deleted from the catalog, along with any photos you uploaded for them. This cannot be undone.\\n\\n' +
+          names.join('\\n') + '\\n\\nType ' + s.toDelete + ' to confirm.');
+        if (String(typed || '').trim() !== String(s.toDelete)) {
+          if (out) out.textContent = 'Cancelled — nothing was changed.';
+          return;
+        }
+      }
+
+      if (out) out.textContent = 'Applying sync…';
+      var result = await apiPost('/admin/shop-catalog/salesplay-csv/apply', spCollectBody());
+      await loadShopCatalog();
+      // The returned plan describes the catalog as it was before applying, so
+      // re-diff against the new state rather than leaving stale work on screen.
+      await spSyncPreview();
+      if (out) {
+        out.textContent = 'Sync applied. Updated ' + fmt(result.productsUpdated) +
+          ', created ' + fmt(result.productsCreated) +
+          ', hidden ' + fmt(result.productsHidden) +
+          ', deleted ' + fmt(result.productsDeleted) +
+          '. Tables below now show what is left.';
+      }
     }
 
     function haAbsoluteImageUrl(url) {
@@ -8387,7 +9111,6 @@ export class AdminDashboardController {
         if (btn) mailTableAction(btn.getAttribute('data-mail-act'), btn.getAttribute('data-id')).catch(mailListErr);
       });
       mailLoadTemplates().catch(function () {});
-      mailLoadVoucherDefs().catch(function () {});
       loadMailCampaigns().catch(mailListErr);
       mailUpdateAudienceCount();
     }
@@ -8398,19 +9121,6 @@ export class AdminDashboardController {
         document.getElementById('mailAudience').value === 'BIRTHDAY_UPCOMING' ? '' : 'none';
     }
 
-    async function mailLoadVoucherDefs() {
-      var sel = document.getElementById('mailVoucherDef');
-      if (!sel) return;
-      var defs = await api('/admin/voucher-definitions');
-      var current = sel.value;
-      sel.innerHTML = '<option value="">— no voucher —</option>' + (defs || [])
-        .filter(function (d) { return d.isActive; })
-        .map(function (d) {
-          var extra = d.rebateValueSen ? ' (RM' + (d.rebateValueSen / 100).toFixed(2) + ' off)' : '';
-          return '<option value="' + vcEsc(d.id) + '">' + vcEsc(d.code + ' — ' + d.title + extra) + '</option>';
-        }).join('');
-      if (current) sel.value = current;
-    }
 
     async function mailLoadTemplates() {
       var grid = document.getElementById('mailTemplateGrid');
@@ -8463,8 +9173,6 @@ export class AdminDashboardController {
       document.getElementById('mailAudience').value = 'OPTED_IN';
       document.getElementById('mailTier').value = '';
       document.getElementById('mailBirthdayDays').value = '14';
-      document.getElementById('mailVoucherDef').value = '';
-      document.getElementById('mailVoucherValidDays').value = '';
       mailSyncBirthdayVisibility();
       document.getElementById('mailEditorMode').textContent = 'new campaign';
       document.getElementById('mailPreviewWrap').style.display = 'none';
@@ -8475,7 +9183,6 @@ export class AdminDashboardController {
 
     function mailEditorPayload() {
       var birthdayDays = parseInt(document.getElementById('mailBirthdayDays').value, 10);
-      var voucherValidDays = parseInt(document.getElementById('mailVoucherValidDays').value, 10);
       return {
         name: document.getElementById('mailName').value.trim(),
         templateKind: document.getElementById('mailTemplateKind').value || 'PLAIN',
@@ -8485,8 +9192,6 @@ export class AdminDashboardController {
         audience: document.getElementById('mailAudience').value,
         tierFilter: document.getElementById('mailTier').value.trim() || null,
         birthdayWindowDays: Number.isFinite(birthdayDays) ? birthdayDays : null,
-        voucherDefinitionId: document.getElementById('mailVoucherDef').value || null,
-        voucherValidDays: Number.isFinite(voucherValidDays) ? voucherValidDays : null,
       };
     }
 
@@ -8603,8 +9308,7 @@ export class AdminDashboardController {
       var rows = (data.campaigns || []).map(function (c) {
         var audience = (c.audience === 'ALL_WITH_EMAIL' ? 'All with email'
           : c.audience === 'BIRTHDAY_UPCOMING' ? '🎂 Birthday ≤ ' + (c.birthdayWindowDays || 14) + 'd'
-          : 'Opted-in') + (c.tierFilter ? ' · ' + vcEsc(c.tierFilter) : '') +
-          (c.voucherDefinitionId ? ' · 🎟️ voucher' : '');
+          : 'Opted-in') + (c.tierFilter ? ' · ' + vcEsc(c.tierFilter) : '');
         var whenTxt = '';
         if (c.status === 'SCHEDULED' && c.scheduledAt) whenTxt = new Date(c.scheduledAt).toLocaleString();
         else if (c.completedAt) whenTxt = new Date(c.completedAt).toLocaleString();
@@ -8642,8 +9346,6 @@ export class AdminDashboardController {
         document.getElementById('mailAudience').value = c.audience || 'OPTED_IN';
         document.getElementById('mailTier').value = c.tierFilter || '';
         document.getElementById('mailBirthdayDays').value = c.birthdayWindowDays || '14';
-        document.getElementById('mailVoucherDef').value = c.voucherDefinitionId || '';
-        document.getElementById('mailVoucherValidDays').value = c.voucherValidDays || '';
         mailSyncBirthdayVisibility();
         var editable = c.status === 'DRAFT' || c.status === 'SCHEDULED';
         document.getElementById('mailEditorMode').textContent =
@@ -8672,31 +9374,57 @@ export class AdminDashboardController {
 
     async function loadAll() {
       statusPanel.innerHTML = 'Loading&hellip;';
-      const tasks = [
-        loadOverview(),
-        loadVoucherCampaigns(),
-        loadCustomers(),
-        loadLoyalty(),
-        loadGiftRewards(),
-        loadWalletLedger(),
-        loadAudit(),
-        loadLoginAudit(),
-        loadCampaignSegments(),
-        loadCampaignHistory(),
-        loadCampaignVoucherInsights(),
-        loadImportHistory(),
-        loadExportJobs(),
-        loadReporting(),
-        loadPerksCampaignRules(),
-        loadShopCatalog(),
-        loadBentoMenu(),
-        scRefreshSitesCatalogFileHint(),
-        loadShopLayout(),
-        loadHomeAdSlides(),
-        loadPopularItems(),
+      try {
+        await api('/admin/auth/me');
+      } catch (err) {
+        isConnected = false;
+        updateConnectionUi();
+        const msg = (err && err.message) || String(err);
+        const rejected = msg.indexOf('(401)') !== -1;
+        const text = !rejected
+          ? 'Could not reach the admin API: ' + msg
+          : currentAuthMode === 'jwt'
+            ? 'Your admin session has expired or is invalid. Sign in again.'
+            : 'This API key is not accepted by the server. Use one of the keys set in ADMIN_API_KEYS on the server, or sign in with email and password.';
+        statusPanel.textContent = text;
+        throw new Error(text);
+      }
+      const loaders = [
+        ['Overview', loadOverview],
+        ['Vouchers', loadVoucherCampaigns],
+        ['Customers', loadCustomers],
+        ['Loyalty transactions', loadLoyalty],
+        ['Gift rewards', loadGiftRewards],
+        ['Wallet transactions', loadWalletLedger],
+        ['Audit logs', loadAudit],
+        ['Admin login logs', loadLoginAudit],
+        ['Customer segments', loadCampaignSegments],
+        ['Campaign history', loadCampaignHistory],
+        ['Campaign insights', loadCampaignVoucherInsights],
+        ['Import history', loadImportHistory],
+        ['Export jobs', loadExportJobs],
+        ['Reports', loadReporting],
+        ['Perks campaign rules', loadPerksCampaignRules],
+        ['Shopping catalog', loadShopCatalog],
+        ['Bento menu', loadBentoMenu],
+        ['Catalog file info', scRefreshSitesCatalogFileHint],
+        ['SalesPlay product list', spRefreshCsvHint],
+        ['Shop layout', loadShopLayout],
+        ['Home ad carousel', loadHomeAdSlides],
+        ['Popular items', loadPopularItems],
       ];
-      const results = await Promise.allSettled(tasks);
-      const failed = results.filter((r) => r.status === 'rejected');
+      const results = await Promise.allSettled(
+        loaders.map(function (l) {
+          return Promise.resolve().then(l[1]);
+        }),
+      );
+      const failed = [];
+      results.forEach(function (r, i) {
+        if (r.status !== 'rejected') return;
+        const reason = (r.reason && r.reason.message) || String(r.reason);
+        failed.push(loaders[i][0] + ' (' + reason.slice(0, 140) + ')');
+        console.warn('[admin-dashboard] ' + loaders[i][0] + ' failed to load:', r.reason);
+      });
       const succeeded = results.length - failed.length;
       if (!failed.length) {
         isConnected = true;
@@ -8712,7 +9440,7 @@ export class AdminDashboardController {
       }
       isConnected = true;
       updateConnectionUi();
-      statusPanel.textContent = 'Connected with limited access. Some modules could not load due to permissions or unavailable endpoints.';
+      statusPanel.textContent = 'Connected with limited access. Could not load: ' + failed.join('; ');
     }
 
     function firstVisibleView() {
@@ -8743,7 +9471,22 @@ export class AdminDashboardController {
 
     async function applyDashboardConfig() {
       try {
-        var res = await fetch('/admin-dashboard/config.json');
+        // Recovery hatch: ?menu=all shows the whole sidebar for this page load
+        // without changing what is saved, so a menu hidden down to nothing can
+        // always be reopened and fixed.
+        if (new URLSearchParams(window.location.search).get('menu') === 'all') {
+          document.querySelectorAll('.nav-group[data-menu-group]').forEach(function (g) {
+            g.classList.remove('hidden');
+            var items = g.querySelector('.nav-items');
+            if (items) items.classList.remove('hidden');
+          });
+          document.querySelectorAll('.nav-btn[data-view]').forEach(function (b) {
+            b.classList.remove('hidden');
+          });
+          hiddenViews = new Set();
+          return;
+        }
+        var res = await fetch('/admin-dashboard/config.json', { cache: 'no-store' });
         if (!res.ok) return;
         var cfg = await res.json();
         var groups = (cfg && cfg.menuGroups) || {};
@@ -8791,6 +9534,112 @@ export class AdminDashboardController {
         // Ignore config load failures and keep default menu behavior.
       }
     }
+
+    function mvSetStatus(text, isError) {
+      var el = document.getElementById('mvStatus');
+      if (!el) return;
+      el.textContent = text || '';
+      el.style.color = isError ? '#b91c1c' : '';
+    }
+
+    function mvErrorText(err) {
+      var msg = (err && err.message) || String(err);
+      if (msg.indexOf('(403)') !== -1) return 'Only admins with admin:manage (Super admin) can change the menu.';
+      return msg;
+    }
+
+    function mvSyncGroupBox(groupEl) {
+      var master = groupEl.querySelector('input[data-mv-group]');
+      if (!master) return;
+      var items = groupEl.querySelectorAll('input[data-mv-view]');
+      var on = 0;
+      items.forEach(function (i) { if (i.checked) on += 1; });
+      master.checked = on > 0 && on === items.length;
+      master.indeterminate = on > 0 && on < items.length;
+    }
+
+    function renderMenuVisibility(data) {
+      var root = document.getElementById('mvGroups');
+      if (!root) return;
+      root.innerHTML = (data.groups || []).map(function (g) {
+        // Every item is the admin's choice now. Only this screen itself stays
+        // ticked, so the menu can always be changed back.
+        var items = (g.views || []).map(function (v) {
+          var dis = v.locked ? ' disabled' : '';
+          return '<label class="mv-item"><input type="checkbox" data-mv-view="' + vcEsc(v.id) + '"' +
+            (v.visible ? ' checked' : '') + dis + ' /> ' + vcEsc(v.label) +
+            (v.locked ? ' <span class="mv-lock">always shown</span>' : '') + '</label>';
+        }).join('');
+        return '<div class="mv-group" data-mv-key="' + vcEsc(g.key) + '">' +
+          '<div class="mv-group-head"><label><input type="checkbox" data-mv-group="' + vcEsc(g.key) + '" /> ' +
+          vcEsc(g.label) + '</label></div>' +
+          items + '</div>';
+      }).join('');
+      root.querySelectorAll('.mv-group').forEach(mvSyncGroupBox);
+      mvSetStatus(data.customized
+        ? 'Showing your saved menu.'
+        : 'Showing the default menu. Save to keep your own selection.');
+    }
+
+    async function loadMenuVisibility() {
+      mvSetStatus('Loading…');
+      try {
+        renderMenuVisibility(await api('/admin/dashboard-menu'));
+      } catch (err) {
+        mvSetStatus(mvErrorText(err), true);
+      }
+    }
+
+    async function saveMenuVisibility() {
+      var views = {};
+      document.querySelectorAll('#mvGroups input[data-mv-view]').forEach(function (el) {
+        views[el.getAttribute('data-mv-view')] = el.checked;
+      });
+      mvSetStatus('Saving…');
+      try {
+        renderMenuVisibility(await apiPut('/admin/dashboard-menu', { views: views }));
+        await applyDashboardConfig();
+        mvSetStatus('Saved. The sidebar now shows your selection.');
+      } catch (err) {
+        mvSetStatus(mvErrorText(err), true);
+      }
+    }
+
+    async function resetMenuVisibility() {
+      if (!window.confirm('Reset the sidebar to the default menu?')) return;
+      mvSetStatus('Resetting…');
+      try {
+        renderMenuVisibility(await apiDelete('/admin/dashboard-menu'));
+        await applyDashboardConfig();
+        mvSetStatus('Reset to the default menu.');
+      } catch (err) {
+        mvSetStatus(mvErrorText(err), true);
+      }
+    }
+
+    (function () {
+      var root = document.getElementById('mvGroups');
+      if (root) {
+        root.addEventListener('change', function (e) {
+          var t = e.target;
+          if (!t || t.disabled) return;
+          var groupEl = t.closest('.mv-group');
+          if (!groupEl) return;
+          if (t.hasAttribute('data-mv-group')) {
+            // Skip disabled items (Menu visibility) so the group toggle cannot
+            // try to hide the one screen that must stay reachable.
+            groupEl.querySelectorAll('input[data-mv-view]').forEach(function (i) {
+              if (!i.disabled) i.checked = t.checked;
+            });
+          }
+          mvSyncGroupBox(groupEl);
+        });
+      }
+      var saveBtn = document.getElementById('mvSaveBtn');
+      if (saveBtn) saveBtn.addEventListener('click', function () { saveMenuVisibility(); });
+      var resetBtn = document.getElementById('mvResetBtn');
+      if (resetBtn) resetBtn.addEventListener('click', function () { resetMenuVisibility(); });
+    })();
 
     loginSubmitBtn.addEventListener('click', () => { submitLogin().catch(() => {}); });
     refreshDataBtn.addEventListener('click', () => {
@@ -8892,18 +9741,24 @@ export class AdminDashboardController {
         saveReportingSettings(true).catch(function (e) { statusPanel.textContent = e.message; });
       });
     }
+    var demoModeSaveBtn = document.getElementById('demoModeSaveBtn');
+    if (demoModeSaveBtn) {
+      demoModeSaveBtn.addEventListener('click', function () {
+        saveDemoModeSetting().catch(function (e) { statusPanel.textContent = e.message; });
+      });
+    }
     // Any filter/sort change jumps back to page 1 and reloads.
     function reloadCustomersFromPageOne() {
       customerPage = 1;
       loadCustomers().catch((e) => { statusPanel.textContent = e.message; });
     }
-    ['customerSortBy', 'customerSortDir', 'customerStatusFilter', 'customerPageSize'].forEach(function (id) {
+    ['customerSortBy', 'customerSortDir', 'customerStatusFilter', 'customerTierFilter', 'customerPageSize'].forEach(function (id) {
       const el = document.getElementById(id);
       if (el) el.addEventListener('change', reloadCustomersFromPageOne);
     });
     const customerHasVoucherEl = document.getElementById('customerHasVoucher');
     if (customerHasVoucherEl) customerHasVoucherEl.addEventListener('change', reloadCustomersFromPageOne);
-    ['customerSearch', 'customerTierFilter', 'customerSourceFilter', 'customerTagFilter'].forEach(function (id) {
+    ['customerSearch', 'customerSourceFilter', 'customerTagFilter'].forEach(function (id) {
       const el = document.getElementById(id);
       if (el) el.addEventListener('keydown', function (e) {
         if (e.key === 'Enter') { e.preventDefault(); reloadCustomersFromPageOne(); }
@@ -9400,6 +10255,30 @@ export class AdminDashboardController {
         'pull ' + (d.pullEnabled ? 'on' : 'off') + ' · reconcile ' + (d.reconcileEnabled ? 'on' : 'off');
       document.getElementById('fsValWebhook').textContent = fsAgo(d.lastWebhookAt);
       document.getElementById('fsValPull').textContent = fsAgo(d.lastPulledAt);
+      document.getElementById('fsPullDetail').textContent =
+        d.pullInProgress ? 'pull running now…' : 'backfill / reconciliation';
+
+      // Scheduled pull: cadence plus how long until the next one is due.
+      var everyLabel = d.intervalHours === 1
+        ? 'every hour'
+        : d.intervalHours < 1
+          ? 'every ' + Math.round(d.intervalHours * 60) + ' min'
+          : 'every ' + d.intervalHours + 'h';
+      if (!d.reconcileEnabled) {
+        document.getElementById('fsValSchedule').textContent = 'Off';
+        document.getElementById('fsScheduleDetail').textContent =
+          'set SALESPLAY_RECONCILE_ENABLED=true';
+      } else {
+        document.getElementById('fsValSchedule').textContent = everyLabel;
+        var dueMs = d.nextPullDueAt ? new Date(d.nextPullDueAt).getTime() - Date.now() : 0;
+        var dueLabel = dueMs <= 0
+          ? 'due now'
+          : dueMs < 60 * 60 * 1000
+            ? 'next in ' + Math.max(1, Math.round(dueMs / 60000)) + ' min'
+            : 'next in ' + Math.round(dueMs / 3600000) + 'h';
+        document.getElementById('fsScheduleDetail').textContent =
+          dueLabel + ' · ' + d.lookbackDays + '-day lookback';
+      }
       document.getElementById('fsValToday').textContent = fmt(d.receiptsToday);
       document.getElementById('fsTodayDetail').textContent =
         d.unmatchedReceiptsToday + ' walk-in · ' + d.onlineSettlementReceiptsToday + ' online settlement';
@@ -9480,6 +10359,153 @@ export class AdminDashboardController {
     });
     saBind('fsPullBtn', function () { finRunPull('reconcile'); });
     saBind('fsBackfillBtn', function () { finRunPull('backfill'); });
+
+    // ── Import data (preview → import) ───────────────────────────────────
+    var imBatchId = null;
+    function imEsc(s) {
+      return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+    function imErrorsHtml(errors) {
+      if (!errors || !errors.length) return '';
+      return '<p class="field-hint" style="margin:8px 0 4px">Rows that will be skipped:</p>' +
+        '<table class="data mk-mini-table"><thead><tr><th>Row</th><th>Problem</th></tr></thead><tbody>' +
+        errors.slice(0, 50).map(function (e) {
+          return '<tr><td>' + (e.row ? imEsc(e.row) : '—') + '</td><td>' + imEsc(e.message) + '</td></tr>';
+        }).join('') + '</tbody></table>';
+    }
+    var IM_ACTION = { link: 'Link to member', create: 'Create member', unchanged: 'Already linked', conflict: 'Conflict — skipped' };
+    function imSalesplayCounts(c) {
+      if (!c) return '';
+      return '<div style="display:flex;flex-wrap:wrap;gap:6px 14px;margin:6px 0">' +
+        '<span><strong>' + imEsc(c.link) + '</strong> existing members to link</span>' +
+        '<span><strong>' + imEsc(c.create) + '</strong> new members to create</span>' +
+        '<span><strong>' + imEsc(c.unchanged) + '</strong> already linked</span>' +
+        (c.conflict ? '<span class="pill warn">' + imEsc(c.conflict) + ' linked to a different SalesPlay customer</span>' : '') +
+        '</div>';
+    }
+    async function imPreview() {
+      var out = document.getElementById('imResult');
+      var commit = document.getElementById('imCommitBtn');
+      var kind = document.getElementById('imKind').value;
+      var file = document.getElementById('imFile').files[0];
+      imBatchId = null;
+      if (commit) commit.disabled = true;
+      if (!file) { out.textContent = 'Choose a file first.'; return; }
+      out.textContent = 'Reading file…';
+      try {
+        var fd = new FormData();
+        fd.append('file', file);
+        var res = await fetch('/admin/import/preview/' + encodeURIComponent(kind), { method: 'POST', headers: getAuthHeaders(), body: fd });
+        var data = await res.json().catch(function () { return {}; });
+        if (!res.ok) throw new Error(data.message || ('Preview failed (' + res.status + ')'));
+        imBatchId = data.batchId;
+        var valid = data.totalRows - (data.errors ? data.errors.length : 0);
+        var rows = (data.preview || []).map(function (p) {
+          return '<tr><td>' + imEsc(p.phone_e164) + '</td><td>' + imEsc(p.display_name || '') + '</td>' +
+            (kind === 'SALESPLAY_CUSTOMERS'
+              ? '<td>' + imEsc(p.salesplay_customer_id) + ' <span class="field-hint">(' + imEsc(p.id_column === 'customer_code' ? 'Customer Code' : 'Customer ID') + ')</span></td><td>' + imEsc(IM_ACTION[p.action] || p.action || '') + '</td>'
+              : '<td colspan="2">' + imEsc(JSON.stringify(p)) + '</td>') +
+            '</tr>';
+        }).join('');
+        out.innerHTML =
+          '<p style="margin:0"><strong>' + imEsc(valid) + '</strong> of ' + imEsc(data.totalRows) + ' rows are ready to import.</p>' +
+          imSalesplayCounts(data.salesplay) +
+          (rows
+            ? '<p class="field-hint" style="margin:8px 0 4px">First rows:</p><table class="data mk-mini-table"><thead><tr><th>Phone</th><th>Name</th>' +
+              (kind === 'SALESPLAY_CUSTOMERS' ? '<th>SalesPlay customer</th><th>Will</th>' : '<th colspan="2">Values</th>') +
+              '</tr></thead><tbody>' + rows + '</tbody></table>'
+            : '') +
+          imErrorsHtml(data.errors);
+        if (commit) commit.disabled = !(valid > 0);
+      } catch (e) {
+        out.textContent = e.message || String(e);
+      }
+    }
+    async function imCommit() {
+      var out = document.getElementById('imResult');
+      var commit = document.getElementById('imCommitBtn');
+      if (!imBatchId) return;
+      if (!window.confirm('Import the rows shown in the preview? This cannot be undone automatically.')) return;
+      commit.disabled = true;
+      out.textContent = 'Importing…';
+      try {
+        var r = await apiPost('/admin/import/batches/' + encodeURIComponent(imBatchId) + '/commit', {});
+        var html = '<p style="margin:0;color:#047857"><strong>Imported ' + imEsc(r.successRows) + '</strong> rows' +
+          (r.failedRows ? ' · ' + imEsc(r.failedRows) + ' skipped' : '') + '.</p>';
+        if (r.salesplay) {
+          html += '<p style="margin:6px 0 0">' + imEsc(r.salesplay.link) + ' members linked · ' + imEsc(r.salesplay.create) + ' members created · ' +
+            imEsc(r.salesplay.unchanged) + ' already linked' + (r.salesplay.conflict ? ' · ' + imEsc(r.salesplay.conflict) + ' conflicts left unchanged' : '') + '.</p>';
+          if (r.receipts) {
+            html += '<p style="margin:6px 0 0">Linked <strong>' + imEsc(r.receipts.linked) + '</strong> past in-store receipts and awarded <strong>' +
+              imEsc(r.receipts.pointsAwarded) + '</strong> purchase points.</p>';
+          }
+        }
+        out.innerHTML = html + imErrorsHtml(r.errors);
+        imBatchId = null;
+      } catch (e) {
+        commit.disabled = false;
+        out.textContent = e.message || String(e);
+      }
+    }
+    saBind('imPreviewBtn', function () { imPreview(); });
+    saBind('imCommitBtn', function () { imCommit(); });
+    var imKindEl = document.getElementById('imKind');
+    if (imKindEl) imKindEl.addEventListener('change', function () {
+      imBatchId = null;
+      document.getElementById('imCommitBtn').disabled = true;
+      document.getElementById('imResult').textContent = '';
+      document.getElementById('imKindHint').style.display = imKindEl.value === 'SALESPLAY_CUSTOMERS' ? '' : 'none';
+    });
+
+    // ── Link unlinked in-store receipts to members ───────────────────────
+    function fsRelinkRender(r) {
+      var out = document.getElementById('fsRelinkResult');
+      if (!out) return;
+      var esc = function (s) {
+        return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      };
+      var head = r.dryRun
+        ? '<p style="margin:0 0 6px"><strong>' + esc(r.linked) + '</strong> of ' + esc(r.scanned) + ' unlinked receipts can be linked now (about <strong>' + esc(r.pointsAwarded) + '</strong> pts at 1×; Gold / Platinum members get more).</p>'
+        : '<p style="margin:0 0 6px;color:#047857"><strong>Linked ' + esc(r.linked) + '</strong> receipts and awarded <strong>' + esc(r.pointsAwarded) + '</strong> pts.</p>';
+      var rest = '<p class="field-hint" style="margin:0 0 6px">' + esc(r.noCustomerOnReceipt) + ' walk-in sales had no customer attached at the till (normal). ' +
+        esc(r.stillUnmatched) + ' receipts name a customer we still can\\'t find.</p>';
+      var table = '';
+      if (r.unmatchedExamples && r.unmatchedExamples.length) {
+        table = '<p class="field-hint" style="margin:6px 0 4px">Customers on receipts with no matching member — check the phone on the SalesPlay customer, or whether they have joined the app:</p>' +
+          '<table class="data mk-mini-table"><thead><tr><th>SalesPlay customer id / phone</th><th>Receipts</th><th>Latest receipt</th></tr></thead><tbody>' +
+          r.unmatchedExamples.map(function (u) {
+            return '<tr><td>' + esc(u.hint) + '</td><td>' + esc(u.receipts) + '</td><td>' + esc(u.lastReceipt) + '</td></tr>';
+          }).join('') + '</tbody></table>';
+      }
+      out.innerHTML = head + rest + table;
+    }
+    saBind('fsRelinkPreviewBtn', function () {
+      var out = document.getElementById('fsRelinkResult');
+      var apply = document.getElementById('fsRelinkApplyBtn');
+      if (out) out.textContent = 'Checking unlinked receipts…';
+      api('/admin/reports/pos/relink-receipts')
+        .then(function (r) {
+          fsRelinkRender(r);
+          if (apply) apply.disabled = !(r.linked > 0);
+        })
+        .catch(function (e) { if (out) out.textContent = e.message || String(e); });
+    });
+    saBind('fsRelinkApplyBtn', function () {
+      var out = document.getElementById('fsRelinkResult');
+      var apply = document.getElementById('fsRelinkApplyBtn');
+      if (!window.confirm('Link the receipts shown in the preview to their members and award the purchase points they missed?')) return;
+      if (apply) apply.disabled = true;
+      if (out) out.textContent = 'Linking receipts…';
+      apiPost('/admin/reports/pos/relink-receipts', {})
+        .then(function (r) {
+          fsRelinkRender(r);
+          loadFinanceSync().catch(function () {});
+        })
+        .catch(function (e) {
+          if (apply) apply.disabled = false;
+          if (out) out.textContent = e.message || String(e);
+        });
+    });
 
     document.querySelectorAll('.template-dl-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -9564,6 +10590,7 @@ export class AdminDashboardController {
     document.getElementById('refreshShopCatalogBtn').addEventListener('click', () => {
       loadShopCatalog().catch((e) => { statusPanel.textContent = e.message; });
       scRefreshSitesCatalogFileHint().catch(function () {});
+      spRefreshCsvHint().catch(function () {});
     });
     // Shop catalog column sort (click header) + per-column filters.
     var scSortHeaders = document.querySelectorAll('th.sc-sortable');
@@ -9714,8 +10741,11 @@ export class AdminDashboardController {
     var VC_TRIGGERS = {
       WELCOME: { type: 'AUTO', criteria: 'NEW_MEMBER' },
       BIRTHDAY: { type: 'AUTO', criteria: 'BIRTHDAY' },
-      REFERRAL: { type: 'AUTO', criteria: 'REFERRAL_COUNT', thresholdValue: 1 },
-      WINBACK: { type: 'AUTO', criteria: 'INACTIVE_DAYS', thresholdValue: 30 },
+      // No thresholds here: the server applies each template's defaults (birthday
+      // 30 days ahead, referral minimum first order RM30, win-back 60 days) and
+      // admin-web is where they are edited.
+      REFERRAL: { type: 'AUTO', criteria: 'REFERRAL_PURCHASE' },
+      WINBACK: { type: 'AUTO', criteria: 'INACTIVE_DAYS' },
       SPEND_EARN: { type: 'AUTO', criteria: 'MIN_PURCHASE', thresholdValue: 50 },
       CUSTOM: { type: 'MANUAL' }
     };
@@ -9915,12 +10945,33 @@ export class AdminDashboardController {
       if (!window.confirm('Delete campaign "' + name + '"? This cannot be undone.')) return;
       var out = document.getElementById('voucherCampaignsListResult');
       if (out) out.textContent = 'Deleting…';
+      var base = '/admin/campaigns/' + encodeURIComponent(id);
       try {
-        await apiDelete('/admin/campaigns/' + encodeURIComponent(id));
+        await apiDelete(base);
         if (out) out.textContent = 'Deleted.';
         await loadVoucherCampaigns();
       } catch (e) {
-        if (out) out.textContent = e.message || String(e);
+        var msg = e.message || String(e);
+        // apiDelete wraps the server's JSON body in "Request failed (400): {...}".
+        var cut = msg.indexOf('{');
+        var body = null;
+        if (cut >= 0) { try { body = JSON.parse(msg.slice(cut)); } catch (_) { body = null; } }
+        if (body && body.code === 'CAMPAIGN_HAS_UNUSED_VOUCHERS') {
+          // Nothing has been spent, so this is allowed, but members will see the vouchers disappear.
+          if (!window.confirm(body.unusedVouchers + ' unused voucher(s) are in members’ wallets. Deleting "' + name + '" removes them. Delete anyway?')) {
+            if (out) out.textContent = 'Not deleted.';
+            return;
+          }
+          try {
+            await apiDelete(base + '?force=true');
+            if (out) out.textContent = 'Deleted, along with ' + body.unusedVouchers + ' unused voucher(s).';
+            await loadVoucherCampaigns();
+          } catch (e2) {
+            if (out) out.textContent = e2.message || String(e2);
+          }
+          return;
+        }
+        if (out) out.textContent = (body && body.message) || msg;
       }
     }
     function vcOpenIssue(id, name) {
@@ -9962,7 +11013,7 @@ export class AdminDashboardController {
       if (out) out.textContent = 'Issuing…';
       try {
         var res = await apiPost('/admin/campaigns/' + encodeURIComponent(id) + '/issue-all', { reason: 'admin_issue_all' });
-        if (out) out.textContent = 'Issued ' + res.issued + ', skipped ' + res.skipped + ' (already had it), failed ' + res.failed + '.';
+        if (out) out.textContent = 'Issued ' + res.issued + ', skipped ' + res.skipped + ' (already had it)' + (res.skippedBirthday ? ', ' + res.skippedBirthday + ' not issued (birthday not close, or none on file — they get it automatically when it is)' : '') + ', failed ' + res.failed + '.';
         await loadVoucherCampaigns();
       } catch (e) {
         if (out) out.textContent = e.message || String(e);
@@ -10027,7 +11078,56 @@ export class AdminDashboardController {
       (campaigns || []).forEach(function (c) { lastGrCampaignMap[c.id] = c; });
       populateGrCampaigns(campaigns || []);
       renderGiftRewards();
+      loadLegacyRewards().catch(function (e) {
+        var b = document.getElementById('lrBody');
+        if (b) b.innerHTML = '<tr><td colspan="7">' + vcEsc(e.message || String(e)) + '</td></tr>';
+      });
     }
+
+    // ── Older (voucher-series) rewards: show / hide in the member app ─────
+    async function loadLegacyRewards() {
+      var body = document.getElementById('lrBody');
+      if (!body) return;
+      var defs = await api('/admin/voucher-definitions');
+      // Only series that cost points are rewards; the rest are plain vouchers.
+      var rows = (defs || []).filter(function (d) { return (d.pointsCost || 0) > 0; });
+      if (!rows.length) {
+        body.innerHTML = '<tr><td colspan="7">No older rewards.</td></tr>';
+        return;
+      }
+      var rm = function (sen) { return sen != null && sen > 0 ? 'RM ' + (sen / 100).toFixed(2) : '—'; };
+      body.innerHTML = rows.map(function (d) {
+        var shown = !!d.showInRewardsCatalog;
+        return '<tr' + (shown ? '' : ' style="opacity:.6"') + '>' +
+          '<td><strong>' + vcEsc(d.title) + '</strong><div class="field-hint" style="margin:0">' + vcEsc(d.code) + '</div></td>' +
+          '<td style="text-align:right">' + vcEsc(d.pointsCost) + '</td>' +
+          '<td style="text-align:right">' + rm(d.rebateValueSen) + '</td>' +
+          '<td style="text-align:right">' + rm(d.minSpendSen) + '</td>' +
+          '<td>' + statusPill(d.isActive ? 'ACTIVE' : 'INACTIVE') + '</td>' +
+          '<td>' + (shown && d.isActive ? statusPill('Shown') : '<span class="field-hint" style="margin:0">Hidden</span>') + '</td>' +
+          '<td><button type="button" class="btn-outline lr-toggle-btn" style="padding:3px 10px;font-size:12px" data-id="' + vcEsc(d.id) +
+          '" data-show="' + (shown ? '0' : '1') + '" data-title="' + vcEsc(d.title) + '">' + (shown ? 'Hide' : 'Show in app') + '</button></td>' +
+          '</tr>';
+      }).join('');
+    }
+    var lrBodyEl = document.getElementById('lrBody');
+    if (lrBodyEl) lrBodyEl.addEventListener('click', async function (ev) {
+      var b = ev.target && ev.target.closest ? ev.target.closest('.lr-toggle-btn') : null;
+      if (!b) return;
+      var show = b.getAttribute('data-show') === '1';
+      var title = b.getAttribute('data-title') || 'this reward';
+      var out = document.getElementById('lrResult');
+      if (!window.confirm((show ? 'Show "' : 'Hide "') + title + (show ? '" in' : '" from') + ' the member app\\'s Rewards list?')) return;
+      b.disabled = true;
+      try {
+        await apiPatch('/admin/voucher-definitions/' + encodeURIComponent(b.getAttribute('data-id')), { showInRewardsCatalog: show });
+        if (out) { out.style.color = '#047857'; out.textContent = (show ? 'Now shown: ' : 'Hidden: ') + title + '.'; }
+        await loadLegacyRewards();
+      } catch (e) {
+        b.disabled = false;
+        if (out) { out.style.color = '#b91c1c'; out.textContent = 'Could not update: ' + (e.message || String(e)); }
+      }
+    });
     function populateGrCampaigns(campaigns) {
       var sel = document.getElementById('grCampaign');
       if (!sel) return;
@@ -10363,10 +11463,81 @@ export class AdminDashboardController {
         if (panel) { panel.style.display = ''; panel.dataset.customerId = match.id; }
         var resultEl = document.getElementById('wmBfResult');
         if (resultEl) resultEl.textContent = '';
+        if (out) out.textContent = 'Member: ' + (match.displayName ? match.displayName + ' · ' : '') + (match.phoneE164 || '');
+        var ptsResult = document.getElementById('wmPtsResult');
+        if (ptsResult) ptsResult.textContent = '';
+        await wmLoadPointsHistory(match.id);
       } catch (e) {
         if (out) out.textContent = e.message || String(e);
+        var ptsPanel = document.getElementById('wmPtsPanel');
+        if (ptsPanel) ptsPanel.style.display = 'none';
       }
     }
+
+    /** The found member's points entries, with Reverse on those that can be. */
+    async function wmLoadPointsHistory(customerId) {
+      var panel = document.getElementById('wmPtsPanel');
+      var body = document.getElementById('wmPtsBody');
+      if (!panel || !body) return;
+      panel.style.display = '';
+      panel.dataset.customerId = customerId;
+      body.innerHTML = '<tr><td colspan="5">Loading…</td></tr>';
+      var esc = function (s) {
+        return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      };
+      try {
+        var rows = await api('/admin/loyalty-ledger?limit=200&customerId=' + encodeURIComponent(customerId));
+        if (!rows || !rows.length) {
+          body.innerHTML = '<tr><td colspan="5">No points entries yet.</td></tr>';
+          return;
+        }
+        body.innerHTML = rows.map(function (r) {
+          var isReversal = r.referenceType === 'reversal';
+          // Only credits: undoing a redemption would refund points while the
+          // voucher it bought stays issued.
+          var canReverse = !isReversal && !r.reversed && r.deltaPoints > 0;
+          var action = canReverse
+            ? '<button type="button" class="btn-outline wmPtsReverseBtn" style="padding:3px 8px;font-size:12px" data-entry-id="' + esc(r.id) + '" data-points="' + esc(r.deltaPoints) + '">Reverse</button>'
+            : '<span class="field-hint" style="margin:0">' + (isReversal ? 'Reversal' : r.reversed ? 'Reversed' : '') + '</span>';
+          return '<tr' + (r.reversed ? ' style="opacity:.55"' : '') + '>' +
+            '<td style="white-space:nowrap">' + esc(r.createdAt ? new Date(r.createdAt).toLocaleString('en-MY', { dateStyle: 'short', timeStyle: 'short' }) : '-') + '</td>' +
+            '<td style="white-space:normal;word-break:break-word">' + esc(r.referenceType || '—') + '<div class="field-hint" style="margin:0">' + esc(r.reason) + '</div></td>' +
+            '<td style="text-align:right;font-weight:600;color:' + (r.deltaPoints < 0 ? '#b91c1c' : '#047857') + '">' + esc(r.deltaPoints > 0 ? '+' + r.deltaPoints : r.deltaPoints) + '</td>' +
+            '<td style="text-align:right">' + esc(r.balanceAfter) + '</td>' +
+            '<td>' + action + '</td></tr>';
+        }).join('');
+      } catch (e) {
+        body.innerHTML = '<tr><td colspan="5">' + esc(e.message || String(e)) + '</td></tr>';
+      }
+    }
+
+    async function wmReversePoints(btn) {
+      var panel = document.getElementById('wmPtsPanel');
+      var out = document.getElementById('wmPtsResult');
+      var customerId = panel ? panel.dataset.customerId : '';
+      var entryId = btn.getAttribute('data-entry-id');
+      var pts = Number(btn.getAttribute('data-points'));
+      if (!customerId || !entryId) return;
+      var reason = window.prompt('Reason for reversing ' + (pts > 0 ? '+' : '') + pts + ' pts (required, min 3 characters):', 'Points credited in error');
+      if (reason === null) return;
+      reason = reason.trim();
+      if (reason.length < 3) { if (out) out.textContent = 'A reason of at least 3 characters is required.'; return; }
+      if (!window.confirm((pts > 0 ? 'Subtract ' + pts : 'Give back ' + (-pts)) + ' points from this member? The original entry is kept for the audit trail.')) return;
+      btn.disabled = true;
+      try {
+        await apiPost('/admin/loyalty-ledger/' + encodeURIComponent(entryId) + '/reverse', { reason: reason });
+        if (out) { out.style.color = '#047857'; out.textContent = 'Reversed ' + (pts > 0 ? '+' : '') + pts + ' pts.'; }
+        await wmLoadPointsHistory(customerId);
+      } catch (e) {
+        btn.disabled = false;
+        if (out) { out.style.color = '#b91c1c'; out.textContent = 'Could not reverse: ' + (e.message || String(e)); }
+      }
+    }
+    var wmPtsBodyEl = document.getElementById('wmPtsBody');
+    if (wmPtsBodyEl) wmPtsBodyEl.addEventListener('click', function (ev) {
+      var b = ev.target && ev.target.closest ? ev.target.closest('.wmPtsReverseBtn') : null;
+      if (b) wmReversePoints(b);
+    });
     async function wmBfSubmit() {
       var panel = document.getElementById('wmBfPanel');
       var customerId = panel ? panel.dataset.customerId : '';
@@ -10405,6 +11576,7 @@ export class AdminDashboardController {
           res = await apiPost(path, body);
         }
         if (out) out.textContent = 'Credited ' + points + ' points. New balance: ' + res.pointsBalance + '.';
+        wmLoadPointsHistory(customerId).catch(function () {});
         ['wmBfPoints', 'wmBfReason', 'wmBfRef', 'wmBfPassword'].forEach(function (id) {
           var el = document.getElementById(id);
           if (el) el.value = '';
@@ -10748,6 +11920,72 @@ export class AdminDashboardController {
       var out = document.getElementById('scSyncResult');
       if (out) out.textContent = e.message;
     }));
+
+    (function wireSalesplayCatalogSync() {
+      function fail(e) {
+        var out = document.getElementById('spSyncResult');
+        if (out) out.textContent = e.message;
+      }
+      var saveBtn = document.getElementById('spCsvSaveBtn');
+      if (saveBtn) {
+        saveBtn.addEventListener('click', function () {
+          spSaveCsvFile().catch(function (e) {
+            var out = document.getElementById('spCsvSaveResult');
+            if (out) out.textContent = e.message;
+          });
+        });
+      }
+      var previewBtn = document.getElementById('spSyncPreviewBtn');
+      if (previewBtn) previewBtn.addEventListener('click', function () { spSyncPreview().catch(fail); });
+      var applyBtn = document.getElementById('spSyncApplyBtn');
+      if (applyBtn) applyBtn.addEventListener('click', function () { spSyncApply().catch(fail); });
+      // Apply recomputes the plan server-side from whatever is ticked, so a
+      // stale preview must not be what the confirmation dialog describes.
+      ['spOptCodes', 'spOptPrices', 'spOptNewVariants', 'spOptNewProducts', 'spOptMissing']
+        .forEach(function (id) {
+          var el = document.getElementById(id);
+          if (el) {
+            el.addEventListener('change', function () {
+              if (lastSpSyncPlan) spSyncPreview().catch(fail);
+            });
+          }
+        });
+      var csvOnlyBody = document.getElementById('spCsvOnlyBody');
+      if (csvOnlyBody) {
+        csvOnlyBody.addEventListener('change', function (e) {
+          var sel = e.target;
+          if (!sel || !sel.classList || !sel.classList.contains('sp-assign')) return;
+          var code = sel.getAttribute('data-code');
+          if (sel.value === '') delete spAssignments[code];
+          else {
+            var unit = spUnitOptions[Number(sel.value)];
+            if (unit) {
+              spAssignments[code] = {
+                productId: unit.productId,
+                variantLabel: unit.variantLabel,
+              };
+            }
+          }
+          // Re-run so the row moves into Matched with the code change it implies.
+          spSyncPreview().catch(fail);
+        });
+      }
+      var categoryList = document.getElementById('spCategoryList');
+      if (categoryList) {
+        categoryList.addEventListener('change', function (e) {
+          var box = e.target;
+          if (!box || !box.classList || !box.classList.contains('sp-category')) return;
+          var name = spCategoryNames[Number(box.getAttribute('data-i'))];
+          if (name === undefined || !spCategoryChoice) return;
+          spCategoryChoice[name] = box.checked;
+          // The scope changed, so the plan on screen no longer describes what
+          // Apply would do.
+          lastSpSyncPlan = null;
+          var out = document.getElementById('spSyncResult');
+          if (out) out.textContent = 'Categories changed — run Preview sync again.';
+        });
+      }
+    })();
 
     (function wireShopLayoutHandlers() {
       const refreshBtn = document.getElementById('refreshShopLayoutBtn');
@@ -11605,6 +12843,11 @@ export class AdminDashboardController {
       document.getElementById('scName').value = p.name || '';
       document.getElementById('scCategory').value = p.category || 'specials';
       document.getElementById('scCategoryLabel').value = p.categoryLabel || '';
+      document.getElementById('scShopFilter').value = p.shopFilter || '';
+      var SC_FILTER_LABELS = { cheesecake: 'Cheesecake', cream_cake: 'Cream Cake', cookies: 'Cookies', drinks: 'Drinks' };
+      document.getElementById('scShopFilterHint').textContent = p.shopFilter
+        ? 'Set by an admin. Choose Automatic to go back to the guess from its name.'
+        : 'Automatic shows it under: ' + (SC_FILTER_LABELS[p.shopFilterResolved] || 'All only (no filter)') + '. Pick one to override.';
       document.getElementById('scShort').value = p.shortDescription || '';
       document.getElementById('scDesc').value = p.description || '';
       document.getElementById('scImageUrl').value = p.imageUrl || '';
@@ -11650,6 +12893,8 @@ export class AdminDashboardController {
       document.getElementById('scName').value = '';
       document.getElementById('scCategory').value = 'specials';
       document.getElementById('scCategoryLabel').value = '';
+      document.getElementById('scShopFilter').value = '';
+      document.getElementById('scShopFilterHint').textContent = "Which filter chip this product appears under in the member app's shop. Automatic guesses from the name.";
       document.getElementById('scShort').value = '';
       document.getElementById('scDesc').value = '';
       document.getElementById('scImageUrl').value = '';
@@ -11779,6 +13024,8 @@ export class AdminDashboardController {
         name: document.getElementById('scName').value.trim(),
         category: document.getElementById('scCategory').value,
         categoryLabel: document.getElementById('scCategoryLabel').value.trim() || undefined,
+        // '' = Automatic (clears an earlier admin choice).
+        shopFilter: document.getElementById('scShopFilter').value,
         shortDescription: document.getElementById('scShort').value.trim(),
         description: document.getElementById('scDesc').value.trim(),
         imageUrl: document.getElementById('scImageUrl').value.trim(),
@@ -12070,8 +13317,14 @@ export class AdminDashboardController {
               statusPanel.textContent = err.message || String(err);
             });
           }
+          if (view === 'settings-menu' && isConnected) {
+            loadMenuVisibility();
+          }
           if (view === 'settings-system' && isConnected) {
             loadReportingSettings().catch(function (err) {
+              statusPanel.textContent = err.message || String(err);
+            });
+            loadDemoModeSetting().catch(function (err) {
               statusPanel.textContent = err.message || String(err);
             });
           }

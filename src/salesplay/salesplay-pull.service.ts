@@ -1,23 +1,23 @@
-import {
-  Injectable,
-  Logger,
-  OnModuleDestroy,
-  OnModuleInit,
-} from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
+import { Cron, CronExpression } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
 import { ReportingSettingsService } from '../admin/reporting-settings.service';
 import { SalesplayService } from './salesplay.service';
-import { SalesplayWebhookService } from './salesplay-webhook.service';
+import {
+  SalesplayWebhookService,
+  type RelinkReport,
+} from './salesplay-webhook.service';
 
 /** Resource key used for the receipts row in salesplay_sync_state. */
 const RECEIPTS_RESOURCE = 'receipts';
 const CREDIT_NOTES_RESOURCE = 'credit_notes';
 
-/** How often the reconcile scheduler wakes to check whether a pull is due. */
-const RECONCILE_POLL_MS = 60 * 60 * 1000; // hourly
 /** Safety cap on pages per run so a bad cursor can never loop forever. */
 const MAX_PAGES_PER_RUN = 500;
+
+/** The reconcile runs once per Malaysia calendar day; reported as the cadence. */
+const RECONCILE_INTERVAL_HOURS = 24;
 
 export type PullSummary = {
   resource: string;
@@ -38,6 +38,24 @@ export type PosSyncHealth = {
   unmatchedReceiptsToday: number;
   onlineSettlementReceiptsToday: number;
   totalReceipts: number;
+  /** Scheduler state, so the admin screen can show the cadence. */
+  intervalHours: number;
+  lookbackDays: number;
+  /** Null when the scheduled reconcile is switched off. */
+  nextPullDueAt: string | null;
+  pullInProgress: boolean;
+  /** The most recently received till receipt, however it arrived. */
+  lastReceipt: {
+    receiptNumber: string | null;
+    netCents: number;
+    /** When SalesPlay says it was sold, if known. */
+    soldAt: string | null;
+    /** When the member app received it. */
+    receivedAt: string;
+    source: string;
+    /** Linked to a member (points awarded). */
+    matchedMember: boolean;
+  } | null;
 };
 
 /**
@@ -55,9 +73,8 @@ export type PosSyncHealth = {
  * off so nothing calls the SalesPlay API until deliberately switched on.
  */
 @Injectable()
-export class SalesplayPullService implements OnModuleInit, OnModuleDestroy {
+export class SalesplayPullService {
   private readonly logger = new Logger(SalesplayPullService.name);
-  private reconcileTimer: NodeJS.Timeout | null = null;
   private running = false;
 
   constructor(
@@ -68,21 +85,27 @@ export class SalesplayPullService implements OnModuleInit, OnModuleDestroy {
     private readonly reportingSettings: ReportingSettingsService,
   ) {}
 
-  onModuleInit(): void {
+  /**
+   * Scheduler tick.
+   *
+   * Polls every 5 minutes but only *acts* on the first tick of a new Malaysia
+   * calendar day, so the reconcile lands within ~5 minutes of 12am MYT. The
+   * poll has to be finer than the target cadence: an hourly poll gated on a
+   * rolling "hours since the last run" window drifted later every day.
+   *
+   * Reading the due-time from `lastPulledAt` in the database (rather than an
+   * in-process timer) means a redeploy does not reset the schedule.
+   */
+  @Cron(CronExpression.EVERY_5_MINUTES)
+  async reconcileTick(): Promise<void> {
     if (process.env.NODE_ENV === 'test') return;
-    if (!this.reconcileEnabled()) return;
-    this.reconcileTimer = setInterval(() => {
-      void this.runReconcileIfDue().catch((err) => {
-        this.logger.error(
-          `SalesPlay reconcile tick failed: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      });
-    }, RECONCILE_POLL_MS);
-    this.reconcileTimer.unref?.();
-  }
-
-  onModuleDestroy(): void {
-    if (this.reconcileTimer) clearInterval(this.reconcileTimer);
+    try {
+      await this.runReconcileIfDue();
+    } catch (err) {
+      this.logger.error(
+        `SalesPlay reconcile tick failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   private flagOn(name: string): boolean {
@@ -98,11 +121,21 @@ export class SalesplayPullService implements OnModuleInit, OnModuleDestroy {
     return this.flagOn('SALESPLAY_RECONCILE_ENABLED');
   }
 
+  /** When the next scheduled pull becomes due, or null when not scheduled. */
+  private nextDueAt(lastPulledAt: Date | null | undefined): Date | null {
+    if (!this.reconcileEnabled()) return null;
+    const last = lastPulledAt?.getTime() ?? 0;
+    const today = startOfTodayMyt().getTime();
+    // Today's run is done, so the next one waits for the next MYT midnight.
+    if (last >= today) return new Date(today + 86_400_000);
+    return new Date();
+  }
+
   /**
    * Nightly reconcile: run once per Malaysia calendar day, the first time the
-   * hourly poll ticks after local midnight — not a rolling "N hours since last
-   * run" window, so it lands at ~12am MYT every day regardless of exactly when
-   * the server started or when yesterday's run happened to fire.
+   * 5-minute poll ticks after local midnight — not a rolling "N hours since
+   * last run" window, so it lands at ~12am MYT every day regardless of exactly
+   * when the server started or when yesterday's run happened to fire.
    */
   private async runReconcileIfDue(): Promise<void> {
     if (!this.reconcileEnabled() || this.running) return;
@@ -120,18 +153,26 @@ export class SalesplayPullService implements OnModuleInit, OnModuleDestroy {
    * Reconciliation pull: fetch recent records (a lookback window, not the full
    * cursor) and ingest any the webhooks missed. Cheap and idempotent.
    */
-  async reconcile(): Promise<{ receipts: PullSummary; creditNotes: PullSummary }> {
+  async reconcile(): Promise<{
+    receipts: PullSummary;
+    creditNotes: PullSummary;
+  }> {
     const lookbackDays = this.reconcileLookbackDays();
     const fromDate = salesplayFromDateTime(
       new Date(Date.now() - lookbackDays * 86_400_000),
     );
-    const receipts = await this.pullReceipts({ fromDate, persistCursor: false });
+    const receipts = await this.pullReceipts({
+      fromDate,
+      persistCursor: false,
+    });
     const creditNotes = await this.pullCreditNotes({ fromDate });
     return { receipts, creditNotes };
   }
 
   private reconcileLookbackDays(): number {
-    const n = Number(this.config.get<string>('SALESPLAY_RECONCILE_LOOKBACK_DAYS'));
+    const n = Number(
+      this.config.get<string>('SALESPLAY_RECONCILE_LOOKBACK_DAYS'),
+    );
     return Number.isFinite(n) && n > 0 ? n : 3;
   }
 
@@ -140,7 +181,10 @@ export class SalesplayPullService implements OnModuleInit, OnModuleDestroy {
    * sales reporting cutoff (`salesStartDate`) — or `SALESPLAY_BACKFILL_FROM` if
    * set — persisting the receipts cursor so it can resume.
    */
-  async backfill(): Promise<{ receipts: PullSummary; creditNotes: PullSummary }> {
+  async backfill(): Promise<{
+    receipts: PullSummary;
+    creditNotes: PullSummary;
+  }> {
     const fromDate = this.backfillFromDate();
     this.logger.log(
       `SalesPlay backfill starting from ${fromDate ?? '(no cutoff — full history)'}.`,
@@ -275,7 +319,10 @@ export class SalesplayPullService implements OnModuleInit, OnModuleDestroy {
     return row?.cursor ?? null;
   }
 
-  private async saveCursor(resource: string, cursor: string | null): Promise<void> {
+  private async saveCursor(
+    resource: string,
+    cursor: string | null,
+  ): Promise<void> {
     await this.prisma.salesplaySyncState.upsert({
       where: { resource },
       create: { resource, cursor },
@@ -289,6 +336,11 @@ export class SalesplayPullService implements OnModuleInit, OnModuleDestroy {
       create: { resource, lastPulledAt: new Date() },
       update: { lastPulledAt: new Date() },
     });
+  }
+
+  /** Link stored in-store receipts that have no member yet (see the webhook service). */
+  relinkUnmatchedReceipts(dryRun: boolean): Promise<RelinkReport> {
+    return this.webhook.relinkUnmatchedReceipts({ dryRun });
   }
 
   /** Data for the admin sync-health panel. */
@@ -307,8 +359,11 @@ export class SalesplayPullService implements OnModuleInit, OnModuleDestroy {
       unmatchedReceiptsToday,
       onlineSettlementReceiptsToday,
       totalReceipts,
+      lastReceipt,
     ] = await Promise.all([
-      this.prisma.posReceipt.count({ where: { businessDate: { gte: todayStart } } }),
+      this.prisma.posReceipt.count({
+        where: { businessDate: { gte: todayStart } },
+      }),
       this.prisma.posCreditNote.count({
         where: { businessDate: { gte: todayStart } },
       }),
@@ -326,6 +381,18 @@ export class SalesplayPullService implements OnModuleInit, OnModuleDestroy {
         },
       }),
       this.prisma.posReceipt.count(),
+      this.prisma.posReceipt.findFirst({
+        orderBy: { createdAt: 'desc' },
+        select: {
+          receiptNumber: true,
+          salesplayReceiptId: true,
+          netCents: true,
+          soldAt: true,
+          createdAt: true,
+          source: true,
+          customerId: true,
+        },
+      }),
     ]);
 
     return {
@@ -334,11 +401,27 @@ export class SalesplayPullService implements OnModuleInit, OnModuleDestroy {
       reconcileEnabled: this.reconcileEnabled(),
       lastWebhookAt: receiptState?.lastWebhookAt?.toISOString() ?? null,
       lastPulledAt: receiptState?.lastPulledAt?.toISOString() ?? null,
+      intervalHours: RECONCILE_INTERVAL_HOURS,
+      lookbackDays: this.reconcileLookbackDays(),
+      nextPullDueAt:
+        this.nextDueAt(receiptState?.lastPulledAt)?.toISOString() ?? null,
+      pullInProgress: this.running,
       receiptsToday,
       creditNotesToday,
       unmatchedReceiptsToday,
       onlineSettlementReceiptsToday,
       totalReceipts,
+      lastReceipt: lastReceipt
+        ? {
+            receiptNumber:
+              lastReceipt.receiptNumber ?? lastReceipt.salesplayReceiptId,
+            netCents: lastReceipt.netCents,
+            soldAt: lastReceipt.soldAt?.toISOString() ?? null,
+            receivedAt: lastReceipt.createdAt.toISOString(),
+            source: lastReceipt.source,
+            matchedMember: lastReceipt.customerId !== null,
+          }
+        : null,
     };
   }
 }

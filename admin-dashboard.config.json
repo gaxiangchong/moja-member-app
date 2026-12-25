@@ -50,6 +50,7 @@
     "dashboard-activity": true,
     "dashboard-employees": true,
     "customers-list": true,
+    "customers-walkin": true,
     "customer-orders": true,
     "reports-sales": true,
     "bento-overview": true,
