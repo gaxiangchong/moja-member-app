@@ -1600,3 +1600,46 @@ export const setMyDefaultAddress = (id: string) =>
 
 export const deleteMyAddress = (id: string) =>
   addressRequest<SavedAddress[]>(`/${id}`, { method: 'DELETE' });
+
+/**
+ * Registers this install's FCM token for order notifications. Called on sign-in
+ * and whenever FCM rotates the token, so repeat calls with the same token are
+ * expected and cheap.
+ *
+ * Never throws: a member whose token cannot be stored should still be able to
+ * use the app, and the email and WhatsApp notices are unaffected.
+ */
+export async function registerPushDevice(input: {
+  token: string;
+  platform: 'android' | 'ios' | 'web';
+  appVersion?: string | null;
+}): Promise<boolean> {
+  try {
+    const res = await authorizedFetch('/customers/me/devices', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        token: input.token,
+        platform: input.platform,
+        ...(input.appVersion ? { appVersion: input.appVersion } : {}),
+      }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Stops notifying this install. Called on sign-out; never throws. */
+export async function unregisterPushDevice(token: string): Promise<boolean> {
+  try {
+    const res = await authorizedFetch('/customers/me/devices', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}

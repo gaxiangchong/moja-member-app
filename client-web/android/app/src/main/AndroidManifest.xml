@@ -43,6 +43,16 @@
 
         </activity>
 
+        <!--
+            Push notifications. The small icon is deliberately left unset until
+            the brand silhouette exists (see docs/android-app-plan.md): naming a
+            drawable that is not there fails the build, and Android falls back
+            to the launcher icon meanwhile. The colour is the brand navy.
+        -->
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_color"
+            android:resource="@color/colorAccent" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -57,4 +67,12 @@
     <!-- Permissions -->
 
     <uses-permission android:name="android.permission.INTERNET" />
+
+    <!--
+        Android 13+ (API 33) requires this to be both declared and granted at
+        runtime before any notification shows. The app asks for it after the
+        member's first order, not on launch — see client-web/src/platform/push.ts.
+        On API 32 and below notifications need no permission at all.
+    -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 </manifest>

@@ -17,6 +17,8 @@ import {
   fetchMeRewards,
   fetchMyLoyaltyHistory,
   redeemRewardForCode,
+  registerPushDevice,
+  unregisterPushDevice,
   fetchPaymentIntentStatus,
   fetchPopularProducts,
   getToken,
@@ -52,6 +54,15 @@ import {
 import { hideSplashScreen, isNative, publicWebOrigin } from './platform';
 import { onAppResume, startDeepLinks } from './platform/deepLinks';
 import {
+  appVersionLabel,
+  clearDeliveredPushes,
+  pushPermission,
+  pushPlatform,
+  requestPushPermission,
+  startPushRegistration,
+} from './platform/push';
+import { readPersisted, writePersisted } from './platform/storage';
+import {
   clearPendingPayment,
   readPendingPayment,
 } from './payments/pendingPayment';
@@ -68,6 +79,13 @@ import { useShopStore } from './shop/store/useShopStore';
 const PENDING_REFERRAL_KEY = 'moja_pending_referral';
 /** How long a first back press on the home tab counts as "press again to exit". */
 const EXIT_PROMPT_MS = 2000;
+/**
+ * Set once the member has been asked about notifications, so a refusal is not
+ * re-asked on every order. Android itself stops showing the dialog after two
+ * refusals, but it would keep returning 'prompt', and asking again each time
+ * is exactly the nagging that gets an app's notifications turned off for good.
+ */
+const PUSH_ASKED_KEY = 'moja_push_asked';
 const PENDING_CART_HANDOFF_KEY = 'moja_pending_cart_handoff';
 const PENDING_SHOP_SCREEN_KEY = 'moja_pending_shop_screen';
 
@@ -712,6 +730,9 @@ function App() {
   // of each having their own routing code.
   const [deepLinkTick, setDeepLinkTick] = useState(0);
   const [resumeTick, setResumeTick] = useState(0);
+  // The install's current FCM token, as the plugin last reported it. Held so
+  // sign-out can tell the server to stop notifying this phone.
+  const pushTokenRef = useRef<string | null>(null);
   // Whether the sign-in overlay is showing. The app shell (Home/Shop/etc.)
   // renders underneath it at all times — guests can browse and build a cart
   // freely; this only opens when they ask to sign in, or when they try to
@@ -1354,6 +1375,16 @@ function App() {
   };
 
   const handleLogout = () => {
+    // Stop notifying this phone before the token goes, or a shared device keeps
+    // showing the previous member's orders. Sent while the session is still
+    // valid; not awaited, since sign-out must not wait on the network.
+    const device = pushTokenRef.current;
+    if (device) {
+      void unregisterPushDevice(device);
+      pushTokenRef.current = null;
+    }
+    void clearDeliveredPushes();
+
     clearToken();
     setProfile(null);
     setRewardsData(null);
@@ -1595,18 +1626,16 @@ function App() {
     };
   }, []);
 
-  // App Links for our own hostname: a payment return, or a referral invite
-  // opened by someone who already has the app. The incoming parameters are
-  // merged onto the app's own address and replayed through the handling above.
-  useEffect(() => {
-    let dispose: (() => void) | undefined;
-    let cancelled = false;
-    void startDeepLinks((url) => {
+  // Merges parameters onto the app's own address and replays the query-string
+  // handling above, so an App Link, a tapped notification and a cold start from
+  // the same URL all take one code path instead of each having its own routing.
+  const applyIncomingParams = useCallback(
+    (params: Iterable<[string, string]>) => {
       try {
         const target = new URL(window.location.href);
-        url.searchParams.forEach((value, key) => {
+        for (const [key, value] of params) {
           target.searchParams.set(key, value);
-        });
+        }
         window.history.replaceState(
           {},
           '',
@@ -1616,6 +1645,17 @@ function App() {
         /* ignore an unparseable link */
       }
       setDeepLinkTick((t) => t + 1);
+    },
+    [],
+  );
+
+  // App Links for our own hostname: a payment return, or a referral invite
+  // opened by someone who already has the app.
+  useEffect(() => {
+    let dispose: (() => void) | undefined;
+    let cancelled = false;
+    void startDeepLinks((url) => {
+      applyIncomingParams(url.searchParams);
     }).then((d) => {
       if (cancelled) d();
       else dispose = d;
@@ -1624,7 +1664,75 @@ function App() {
       cancelled = true;
       dispose?.();
     };
-  }, []);
+  }, [applyIncomingParams]);
+
+  // Push notifications. Three things happen here, all native-only:
+  //
+  //  - the FCM token arrives (and arrives again whenever FCM rotates it), and
+  //    is registered against the signed-in member;
+  //  - a tapped notification replays its `data` as query parameters, which is
+  //    what lands the member on the order it is about;
+  //  - a member who has already allowed notifications is re-registered on
+  //    launch, since a reinstall or a cleared app gives a fresh token.
+  //
+  // Permission is not requested here — see the order-paid effect below.
+  useEffect(() => {
+    if (!profile) return;
+    let dispose: (() => void) | undefined;
+    let cancelled = false;
+
+    void startPushRegistration({
+      onToken: (token) => {
+        pushTokenRef.current = token;
+        void appVersionLabel().then((appVersion) =>
+          registerPushDevice({ token, platform: pushPlatform(), appVersion }),
+        );
+      },
+      onTap: (data) => {
+        applyIncomingParams(Object.entries(data));
+      },
+    }).then((d) => {
+      if (cancelled) d();
+      else dispose = d;
+    });
+
+    // Re-register an install the member has already said yes to. `register()`
+    // is what makes FCM hand us the token, and it has to be called every launch.
+    void pushPermission().then((state) => {
+      if (!cancelled && state === 'granted') void requestPushPermission();
+    });
+
+    return () => {
+      cancelled = true;
+      dispose?.();
+    };
+  }, [profile, applyIncomingParams]);
+
+  // Asks about notifications once the member has actually placed an order —
+  // the moment the app has just promised to tell them when it is ready, which
+  // is the only moment the request makes sense. Asking on first launch, before
+  // there is anything to be notified about, is what gets it refused.
+  useEffect(() => {
+    if (!isNative()) return;
+    if (!profile) return;
+    if (paymentResult?.status !== 'success') return;
+    let cancelled = false;
+
+    void (async () => {
+      const asked = await readPersisted(PUSH_ASKED_KEY);
+      if (cancelled || asked) return;
+      const state = await pushPermission();
+      if (cancelled || state !== 'prompt') return;
+      // Recorded before the dialog, not after: if the member dismisses it or
+      // the app is killed mid-dialog, we must still not ask on every order.
+      await writePersisted(PUSH_ASKED_KEY, '1');
+      await requestPushPermission();
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [profile, paymentResult?.status]);
 
   // Coming back from a payment Custom Tab produces no deep link at all if the
   // member simply swiped it away, and a WebView under a tab does not always

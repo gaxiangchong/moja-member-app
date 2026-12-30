@@ -19,6 +19,7 @@
     "@capacitor/browser": "^9.0.3",
     "@capacitor/core": "^9.2.1",
     "@capacitor/preferences": "^9.0.3",
+    "@capacitor/push-notifications": "^9.0.3",
     "@capacitor/splash-screen": "^9.0.3",
     "@capacitor/status-bar": "^9.0.3",
     "qrcode": "^1.5.4",

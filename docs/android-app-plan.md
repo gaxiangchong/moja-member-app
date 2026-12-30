@@ -6,12 +6,29 @@ app, same codebase as the member web app. This is the Phase 5 item from
 19 Sep 2026: **Capacitor wrap of `client-web`; `mobile/` (Expo) is not developed
 further.**
 
-Status: **Phases A and B are built.** The shell runs the member web app, and
+Status: **Phases A, B and C are built.** The shell runs the member web app, and
 the five problems in §3 are each addressed: service worker and install banner
 skipped on native, token in Preferences, hardware back resolved against the UI,
 payment in a Custom Tab with a deep-link return, and the WebView origin fixed.
-Nothing has been compiled into an APK or run on a device yet. Phases C–E are
-still plan only.
+Order notices also go out as push notifications, to every install the member is
+signed in to. Nothing has been compiled into an APK or run on a device yet.
+Phases D and E are still plan only.
+
+**Outstanding from Phase C — needs a Google account or a device:**
+
+- **The Firebase project does not exist.** Someone with the Google account has
+  to create it, drop `google-services.json` into `client-web/android/app/`, and
+  set `FCM_SERVICE_ACCOUNT_JSON` (or the three `FCM_*` fields) on the API.
+  Until then the app gets no registration token and the server sends nothing —
+  silently, by design, so a deployment without Firebase behaves exactly as it
+  did before. `client-web/android/PUSH_NOTIFICATIONS.md` has the steps.
+- **The notification small icon is not set.** Android wants a white-on-
+  transparent silhouette; with none it falls back to the launcher icon, which
+  the system draws as a white blob. Same missing brand art as the launcher
+  icons below, and the manifest comment says where it goes.
+- **A tapped notification opens the Orders tab, not the individual order.**
+  The payload already carries `orderNumber`, so highlighting that one order
+  later needs no server or protocol change — only `OrdersTab`.
 
 **Outstanding from Phase B — needs art or a device:**
 
@@ -84,9 +101,10 @@ moja-member-app/
 │  │  │  ├─ externalUrl.ts       open payment/redirect URLs correctly
 │  │  │  ├─ backButton.ts        Android hardware back
 │  │  │  ├─ deepLinks.ts         appUrlOpen → ?ref=, payment return
-│  │  │  └─ push.ts              FCM token registration (Phase C)
-│  │  ├─ api.ts                  edited: storage via platform/storage
-│  │  ├─ App.tsx                 edited: back button, deep links, invite URL
+│  │  │  └─ push.ts              FCM permission, token, notification taps
+│  │  ├─ api.ts                  edited: storage via platform/storage, devices
+│  │  ├─ App.tsx                 edited: back button, deep links, invite URL,
+│  │  │                          push registration and the permission ask
 │  │  └─ … (everything else untouched)
 │  ├─ public/                    manifest + sw.js stay (web only)
 │  ├─ dist/                      Vite output = Capacitor webDir
@@ -94,7 +112,7 @@ moja-member-app/
 │  ├─ android/                   NEW — generated, committed (see below)
 │  │  ├─ app/
 │  │  │  ├─ build.gradle         versionCode / versionName live here
-│  │  │  ├─ google-services.json gitignored (FCM, Phase C)
+│  │  │  ├─ google-services.json gitignored — still to be supplied
 │  │  │  └─ src/main/
 │  │  │     ├─ AndroidManifest.xml
 │  │  │     └─ res/              launcher icons, splash, colors
@@ -298,22 +316,40 @@ emulator against staging.
 **Done when:** the Phase 1 acceptance path from the launch roadmap passes on a
 physical Android phone.
 
-### Phase C — Push notifications (2–4 days)
+### Phase C — Push notifications (2–4 days) — **built**
 
 The reason to have an app at all, per the roadmap: order-ready notifications
 without depending on WhatsApp template approval.
 
-1. Firebase project, `google-services.json` (gitignored), `@capacitor/push-notifications`.
-2. Server: the `/me/devices` push-token endpoint the roadmap already flags as a
-   stub to build, storing token + platform per customer, with de-registration
-   on logout.
-3. Send FCM alongside the existing WhatsApp/email notification on `placed`,
-   `ready`, `cancelled`, reusing the current notification service rather than a
-   parallel path.
-4. Tap-through: notification payload carries the order reference; deep-link
-   handler opens the order status screen.
-5. Android 13+ runtime `POST_NOTIFICATIONS` permission — ask in context (after
-   the first order), not on first launch.
+1. ~~Firebase project~~, `google-services.json` (gitignored),
+   `@capacitor/push-notifications`. The plugin is in and the Gradle side is
+   wired; **the Firebase project itself is still to create** — see the status
+   note at the top and `client-web/android/PUSH_NOTIFICATIONS.md`.
+2. **Done.** `POST|DELETE|GET /customers/me/devices` (under the existing
+   `customers` prefix, not a bare `/me`), backed by a `customer_devices` table.
+   The FCM token is the row's identity and is unique across members, so a phone
+   that signs in as someone else stops notifying whoever had it before.
+   De-registered on sign-out.
+3. **Done.** `OrderNotificationService` pushes alongside the WhatsApp/email
+   notice — including on `placed`, where no message is sent at all because the
+   receipt email is the confirmation. The returned channel still names the
+   messaging channel only. Tokens FCM reports as dead are deleted; a push that
+   fails never affects the message or the order.
+4. **Partly.** The payload carries `tab=orders` and `orderNumber`, replayed
+   through the same query-parameter handling as an App Link, so a tap opens the
+   Orders tab. It does not yet highlight the individual order.
+5. **Done.** Declared in the manifest, requested after the member's first paid
+   order, and remembered so a refusal is not re-asked.
+
+Notes on what was not used:
+
+- **No Firebase Admin SDK.** The server mints its own OAuth2 token from the
+  service-account key with `node:crypto` and posts to the FCM HTTP v1 API. The
+  whole need is one signed JWT and one POST; the SDK would be a large
+  dependency to do exactly that.
+- **Push is native-only.** The web app keeps its service worker and its install
+  prompt; asking a browser for notification permission on top of that is how a
+  site gets muted. Every function in `platform/push.ts` is a no-op on web.
 
 ### Phase D — Play release (3–5 days, mostly waiting)
 

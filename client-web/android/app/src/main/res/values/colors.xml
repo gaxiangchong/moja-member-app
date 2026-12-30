@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Overrides the stock Material indigo/pink that the capacitor-android library
+    ships as defaults. These feed the AppCompat theme and, through
+    `default_notification_color` in the manifest, the accent Android draws on a
+    notification.
+-->
+<resources>
+    <!-- Moja Maison navy; the same value as the web app's theme-color. -->
+    <color name="colorPrimary">#00348d</color>
+    <color name="colorPrimaryDark">#00245f</color>
+    <color name="colorAccent">#00348d</color>
+</resources>
