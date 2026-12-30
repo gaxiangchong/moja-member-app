@@ -16,10 +16,15 @@ import {
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { AuthUser } from '../auth/types/auth-user.type';
+import { CustomerDevicesService } from '../notifications/customer-devices.service';
 import { MemberOrdersSettingsService } from '../orders/member-orders-settings.service';
 import { CustomerAddressesService } from './customer-addresses.service';
 import { CustomersService } from './customers.service';
 import { MemberSavingsService } from './member-savings.service';
+import {
+  RegisterDeviceDto,
+  UnregisterDeviceDto,
+} from './dto/register-device.dto';
 import { UpdateMeDto } from './dto/update-me.dto';
 
 @Controller('customers')
@@ -29,6 +34,7 @@ export class CustomersController {
     private readonly savings: MemberSavingsService,
     private readonly memberOrdersSettings: MemberOrdersSettingsService,
     private readonly addresses: CustomerAddressesService,
+    private readonly devices: CustomerDevicesService,
   ) {}
 
   /**
@@ -108,6 +114,43 @@ export class CustomersController {
     @Param('id', ParseUUIDPipe) id: string,
   ) {
     return this.addresses.remove(user.customerId, id);
+  }
+
+  /**
+   * Registers this app install for push notifications. Called on sign-in and
+   * whenever FCM rotates the token, so it is an upsert rather than a create.
+   */
+  @Post('me/devices')
+  @UseGuards(JwtAuthGuard)
+  async registerMyDevice(
+    @CurrentUser() user: AuthUser,
+    @Body() dto: RegisterDeviceDto,
+  ) {
+    await this.devices.register({
+      customerId: user.customerId,
+      token: dto.token,
+      platform: dto.platform,
+      appVersion: dto.appVersion ?? null,
+    });
+    return { ok: true };
+  }
+
+  /** Stops notifying this install — called on sign-out. */
+  @Delete('me/devices')
+  @UseGuards(JwtAuthGuard)
+  async unregisterMyDevice(
+    @CurrentUser() user: AuthUser,
+    @Body() dto: UnregisterDeviceDto,
+  ) {
+    await this.devices.unregister(user.customerId, dto.token);
+    return { ok: true };
+  }
+
+  /** This member's registered installs, for support and the account screen. */
+  @Get('me/devices')
+  @UseGuards(JwtAuthGuard)
+  async listMyDevices(@CurrentUser() user: AuthUser) {
+    return { devices: await this.devices.listFor(user.customerId) };
   }
 
   @Get('me/rewards')

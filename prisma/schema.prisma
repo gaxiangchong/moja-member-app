@@ -532,6 +532,7 @@ model Customer {
   emailCampaignRecipients   EmailCampaignRecipient[]
   posReceipts               PosReceipt[]
   posCreditNotes            PosCreditNote[]
+  devices                   CustomerDevice[]
 
   @@index([displayName])
   @@index([email])
@@ -576,6 +577,30 @@ enum OrderFulfilmentType {
 }
 
 /// A saved delivery / shipping address in the member's address book.
+/// A push-notification target: one row per app install signed in as this
+/// member. The token is issued by FCM and rotates, so it is the identity here
+/// rather than the device: a rotated token registers as a new row and the old
+/// one is dropped the first time FCM reports it unregistered.
+model CustomerDevice {
+  id         String   @id @default(uuid()) @db.Uuid
+  customerId String   @map("customer_id") @db.Uuid
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  /// FCM registration token. Unique across members: an install that signs in as
+  /// someone else must not keep notifying the previous member.
+  token      String   @unique @db.VarChar(512)
+  /// `android`, `ios`, or `web`.
+  platform   String   @db.VarChar(16)
+  /// Free-form build marker from the client, for support (e.g. `1.0 (1)`).
+  appVersion String?  @map("app_version") @db.VarChar(40)
+  /// Last time the app re-registered this token; stale rows can be pruned.
+  lastSeenAt DateTime @default(now()) @map("last_seen_at")
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  @@index([customerId])
+  @@map("customer_devices")
+}
+
 model CustomerAddress {
   id            String   @id @default(uuid()) @db.Uuid
   customerId    String   @map("customer_id") @db.Uuid
