@@ -28,22 +28,134 @@ const ENABLED = { SALESPLAY_ENABLED: '1', SALESPLAY_ACCESS_TOKEN: 'tok' };
  * raw JSON body on GET requests (per its official Postman collection), so the
  * service bypasses fetch() — tests hook the transport method instead.
  */
+type TransportReply = {
+  status: number;
+  text: string;
+  headers: Record<string, string | string[] | undefined>;
+};
+
+function spyTransport(svc: SalesplayService): jest.SpyInstance {
+  return jest.spyOn(
+    svc as unknown as {
+      getWithJsonBody: (...args: unknown[]) => Promise<TransportReply>;
+    },
+    'getWithJsonBody',
+  );
+}
+
 function mockTransport(
   svc: SalesplayService,
   body: unknown,
   status = 200,
 ): jest.SpyInstance {
-  return jest
-    .spyOn(
-      svc as unknown as {
-        getWithJsonBody: (
-          ...args: unknown[]
-        ) => Promise<{ status: number; text: string }>;
-      },
-      'getWithJsonBody',
-    )
-    .mockResolvedValue({ status, text: JSON.stringify(body) });
+  return spyTransport(svc).mockResolvedValue({
+    status,
+    text: JSON.stringify(body),
+    headers: {},
+  });
 }
+
+/** Replies in order, one per call. */
+function mockTransportSequence(
+  svc: SalesplayService,
+  replies: Array<Partial<TransportReply> & { status: number }>,
+): jest.SpyInstance {
+  const spy = spyTransport(svc);
+  for (const r of replies) {
+    spy.mockResolvedValueOnce({
+      status: r.status,
+      text: r.text ?? '{}',
+      headers: r.headers ?? {},
+    });
+  }
+  return spy;
+}
+
+/**
+ * SalesPlay allows 300 requests per 300 seconds and answers 429 beyond that.
+ * Three callers read lists, and before this they paginated as fast as the
+ * network allowed — which is what prompted SalesPlay's warning. These cover
+ * the gate that now gets in the way.
+ */
+describe('SalesplayService list rate limiting', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  const PACED = { ...ENABLED, SALESPLAY_MIN_REQUEST_INTERVAL_MS: '60' };
+
+  it('defaults to just over one request a second', () => {
+    const svc = new SalesplayService(configWith(ENABLED), prismaStub);
+    expect(svc.listMinIntervalMs()).toBe(1100);
+  });
+
+  it('spaces consecutive list requests by the configured gap', async () => {
+    const svc = new SalesplayService(configWith(PACED), prismaStub);
+    mockTransport(svc, { receipts: [] });
+
+    const startedAt = Date.now();
+    await svc.getReceiptsPage({});
+    await svc.getReceiptsPage({});
+    await svc.getReceiptsPage({});
+
+    // Three requests means two gaps; allow a little timer slack.
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(110);
+  });
+
+  it('paces requests made concurrently, not just sequential ones', async () => {
+    const svc = new SalesplayService(configWith(PACED), prismaStub);
+    mockTransport(svc, { receipts: [] });
+
+    const startedAt = Date.now();
+    await Promise.all([
+      svc.getReceiptsPage({}),
+      svc.getReceiptsPage({}),
+      svc.getCreditNotesPage({}),
+    ]);
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(110);
+  });
+
+  it('waits out a 429 and retries', async () => {
+    const svc = new SalesplayService(configWith(PACED), prismaStub);
+    const spy = mockTransportSequence(svc, [
+      { status: 429 },
+      {
+        status: 200,
+        text: JSON.stringify({ receipts: [{ receipt_id: 'R1' }] }),
+      },
+    ]);
+
+    const page = await svc.getReceiptsPage({});
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(page).toEqual({ items: [{ receipt_id: 'R1' }], nextCursor: null });
+  });
+
+  it('honours Retry-After when SalesPlay sends one', async () => {
+    const svc = new SalesplayService(configWith(PACED), prismaStub);
+    mockTransportSequence(svc, [
+      { status: 429, headers: { 'retry-after': '0.2' } },
+      { status: 200, text: JSON.stringify({ receipts: [] }) },
+    ]);
+
+    const startedAt = Date.now();
+    await svc.getReceiptsPage({});
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(180);
+  });
+
+  it('gives up rather than hammering when 429 keeps coming', async () => {
+    const svc = new SalesplayService(
+      configWith({ ...ENABLED, SALESPLAY_MIN_REQUEST_INTERVAL_MS: '1' }),
+      prismaStub,
+    );
+    const spy = spyTransport(svc).mockResolvedValue({
+      status: 429,
+      text: 'rate limited',
+      headers: {},
+    });
+
+    expect(await svc.getReceiptsPage({})).toBeNull();
+    // The first attempt plus a bounded number of retries, then it stops.
+    expect(spy).toHaveBeenCalledTimes(4);
+  });
+});
 
 describe('SalesplayService.getReceiptsPage', () => {
   afterEach(() => jest.restoreAllMocks());

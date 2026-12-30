@@ -13,15 +13,38 @@ import {
 const RECEIPTS_RESOURCE = 'receipts';
 const CREDIT_NOTES_RESOURCE = 'credit_notes';
 
-/** Safety cap on pages per run so a bad cursor can never loop forever. */
-const MAX_PAGES_PER_RUN = 500;
+/** Safety cap on pages for a backfill, so a bad cursor can never loop forever. */
+const MAX_PAGES_PER_BACKFILL = 500;
+/**
+ * Page cap for a reconcile. The lookback is a few days, so one or two pages is
+ * the norm; a run that wants more than this is a symptom, not a workload, and
+ * the next run picks up anything genuinely missed.
+ */
+const MAX_PAGES_PER_RECONCILE = 20;
+/**
+ * Default gap between reconcile pulls.
+ *
+ * Daily, not hourly. Webhooks are the real-time path and the reconcile only
+ * catches what they dropped, so polling it more often buys nothing and spends
+ * the account's rate limit — SalesPlay wrote to us about exactly that.
+ */
+const DEFAULT_RECONCILE_INTERVAL_HOURS = 24;
+/** Never reconcile more often than this, whatever the environment asks for. */
+const MIN_RECONCILE_INTERVAL_HOURS = 1;
+/** Malaysia has no DST, so a fixed offset is exact. */
+const MYT_OFFSET_MS = 8 * 60 * 60 * 1000;
 
 export type PullSummary = {
   resource: string;
   pagesFetched: number;
   itemsSeen: number;
   itemsIngested: number;
-  stoppedReason: 'exhausted' | 'page_cap' | 'not_configured' | 'fetch_error';
+  stoppedReason:
+    | 'exhausted'
+    | 'page_cap'
+    | 'not_configured'
+    | 'fetch_error'
+    | 'repeated_cursor';
 };
 
 export type PosSyncHealth = {
@@ -121,14 +144,21 @@ export class SalesplayPullService {
   }
 
   /**
-   * Target gap between reconcile pulls. Defaults to hourly; fractions are
-   * allowed (0.5 = every 30 min), floored at the 5-minute tick granularity.
+   * Target gap between reconcile pulls. Daily by default, and never less than
+   * an hour: anything finer is a misreading of what this job is for, and it
+   * was fine-grained polling that drew SalesPlay's rate-limit warning.
    */
   reconcileIntervalHours(): number {
-    const n = Number(
-      this.config.get<string>('SALESPLAY_RECONCILE_INTERVAL_HOURS'),
-    );
-    return Number.isFinite(n) && n > 0 ? n : 1;
+    const raw = this.config.get<string>('SALESPLAY_RECONCILE_INTERVAL_HOURS');
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return DEFAULT_RECONCILE_INTERVAL_HOURS;
+    if (n < MIN_RECONCILE_INTERVAL_HOURS) {
+      this.logger.warn(
+        `SALESPLAY_RECONCILE_INTERVAL_HOURS=${raw} is below the ${MIN_RECONCILE_INTERVAL_HOURS}h floor; using the floor.`,
+      );
+      return MIN_RECONCILE_INTERVAL_HOURS;
+    }
+    return n;
   }
 
   /** When the next scheduled pull becomes due, or null when not scheduled. */
@@ -268,8 +298,13 @@ export class SalesplayPullService {
       let cursor: string | null = opts.persistCursor
         ? await this.loadCursor(resource)
         : null;
+      // A backfill walks history and needs room; a reconcile covers a few days.
+      const maxPages = opts.persistCursor
+        ? MAX_PAGES_PER_BACKFILL
+        : MAX_PAGES_PER_RECONCILE;
+      const seenCursors = new Set<string>();
 
-      for (let page = 0; page < MAX_PAGES_PER_RUN; page++) {
+      for (let page = 0; page < maxPages; page++) {
         const result =
           resource === CREDIT_NOTES_RESOURCE
             ? await this.salesplay.getCreditNotesPage({
@@ -303,7 +338,17 @@ export class SalesplayPullService {
         cursor = result.nextCursor;
         if (opts.persistCursor) await this.saveCursor(resource, cursor);
         if (!cursor) break;
-        if (page === MAX_PAGES_PER_RUN - 1) summary.stoppedReason = 'page_cap';
+        // A cursor we have already followed means the server is handing back
+        // the same page: stop rather than spend the rate limit on a loop.
+        if (seenCursors.has(cursor)) {
+          this.logger.warn(
+            `SalesPlay ${resource} returned a repeated cursor; stopping this run.`,
+          );
+          summary.stoppedReason = 'repeated_cursor';
+          break;
+        }
+        seenCursors.add(cursor);
+        if (page === maxPages - 1) summary.stoppedReason = 'page_cap';
       }
 
       await this.markPulled(resource);
@@ -440,13 +485,20 @@ function salesplayFromDateTime(d: Date): string {
 }
 
 /** UTC-midnight Date for the current Asia/Kuala_Lumpur calendar day. */
-function startOfTodayMyt(): Date {
-  const shifted = new Date(Date.now() + 8 * 60 * 60 * 1000);
-  return new Date(
-    Date.UTC(
-      shifted.getUTCFullYear(),
-      shifted.getUTCMonth(),
-      shifted.getUTCDate(),
-    ),
+/**
+ * The instant the current Malaysian calendar day began, as a real UTC time.
+ *
+ * Shifting by +8h gives the MYT wall clock, from which the date is read; the
+ * same 8 hours then has to come back off, because midnight in MYT is 16:00
+ * UTC the day before. Leaving that out — as this did — put the boundary at
+ * 08:00 MYT and made "today" start eight hours late.
+ */
+export function startOfTodayMyt(): Date {
+  const shifted = new Date(Date.now() + MYT_OFFSET_MS);
+  const midnightMyt = Date.UTC(
+    shifted.getUTCFullYear(),
+    shifted.getUTCMonth(),
+    shifted.getUTCDate(),
   );
+  return new Date(midnightMyt - MYT_OFFSET_MS);
 }

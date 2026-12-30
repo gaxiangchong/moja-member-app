@@ -11,6 +11,11 @@ import type {
 
 const SALESPLAY_TIMEZONE = 'Asia/Kuala_Lumpur';
 
+/** How many times a 429 is waited out before the page fetch gives up. */
+const MAX_RATE_LIMIT_RETRIES = 3;
+/** Longest a single Retry-After is honoured, so a bad header cannot stall a run. */
+const MAX_RETRY_AFTER_MS = 60_000;
+
 /**
  * Member fields we can hand to SalesPlay. Keep this independent of the Prisma
  * model so callers can pass a partial snapshot from anywhere.
@@ -50,6 +55,19 @@ export class SalesplayService {
   } | null = null;
   /** De-dupes concurrent token requests so parallel API calls share one fetch. */
   private oauthInflight: Promise<string | null> | null = null;
+
+  /**
+   * Serialises list GETs and spaces them out.
+   *
+   * SalesPlay allows 300 requests per 300 seconds per account — one a second,
+   * averaged — and answers 429 beyond that. Three things here read lists (the
+   * live-sync poll, the reconcile, and a manual backfill), and nothing stopped
+   * them paginating as fast as the network allowed: a backfill could walk 500
+   * pages back to back. This gate is the single place that cannot be bypassed,
+   * so no caller can breach the limit however it is configured.
+   */
+  private listGate: Promise<void> = Promise.resolve();
+  private lastListRequestAtMs = 0;
 
   constructor(
     private readonly config: ConfigService,
@@ -277,6 +295,37 @@ export class SalesplayService {
     return this.getResourcePage('credit_notes', opts);
   }
 
+  /**
+   * Smallest gap between two list requests, in milliseconds.
+   *
+   * Defaults to 1100ms: SalesPlay's published limit is 300 requests per 300
+   * seconds, so one a second with a little headroom stays inside it even when
+   * the live-sync poll and a backfill overlap. Lower it only if SalesPlay
+   * raises the limit for the account.
+   */
+  listMinIntervalMs(): number {
+    const raw = this.config.get<string>('SALESPLAY_MIN_REQUEST_INTERVAL_MS');
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) return 1100;
+    return Math.floor(n);
+  }
+
+  /**
+   * Waits for this request's turn. Queues behind any request already waiting,
+   * so concurrent callers are spaced rather than all firing at once.
+   */
+  private takeListSlot(): Promise<void> {
+    const minGap = this.listMinIntervalMs();
+    const turn = this.listGate.then(async () => {
+      const waitMs = this.lastListRequestAtMs + minGap - Date.now();
+      if (waitMs > 0) await sleep(waitMs);
+      this.lastListRequestAtMs = Date.now();
+    });
+    // Keep the chain alive even if a caller's own work later rejects.
+    this.listGate = turn.catch(() => undefined);
+    return turn;
+  }
+
   /** Max page size — SalesPlay caps at 250. */
   pullPageSize(): number {
     const n = Number(this.config.get<string>('SALESPLAY_PULL_PAGE_SIZE'));
@@ -323,11 +372,39 @@ export class SalesplayService {
     };
 
     try {
-      const { status, text } = await this.getWithJsonBody(
-        `${this.apiBase()}/${path}`,
-        token,
-        body,
-      );
+      const url = `${this.apiBase()}/${path}`;
+      let status = 0;
+      let text = '';
+      let headers: Record<string, string | string[] | undefined> = {};
+
+      // One retry loop, for 429 only. Everything else fails fast as before.
+      for (let attempt = 0; attempt <= MAX_RATE_LIMIT_RETRIES; attempt++) {
+        await this.takeListSlot();
+        ({ status, text, headers } = await this.getWithJsonBody(
+          url,
+          token,
+          body,
+        ));
+        if (status !== 429) break;
+
+        if (attempt === MAX_RATE_LIMIT_RETRIES) {
+          this.logger.error(
+            `SalesPlay ${resource} GET rate-limited (429) and out of retries. ` +
+              'Raise SALESPLAY_MIN_REQUEST_INTERVAL_MS or slow the callers.',
+          );
+          return null;
+        }
+        // Honour Retry-After when SalesPlay sends one; otherwise back off
+        // geometrically from the configured gap.
+        const waitMs =
+          retryAfterMs(headers) ??
+          this.listMinIntervalMs() * 2 ** (attempt + 1);
+        this.logger.warn(
+          `SalesPlay ${resource} GET rate-limited (429); waiting ${waitMs}ms before retry ${attempt + 1}/${MAX_RATE_LIMIT_RETRIES}.`,
+        );
+        await sleep(waitMs);
+      }
+
       if (status < 200 || status >= 300) {
         // Log the body we sent (no secrets — auth is in the header) so a
         // rejected request shows exactly which filters went out.
@@ -361,7 +438,11 @@ export class SalesplayService {
     urlStr: string,
     token: string,
     body: Record<string, string>,
-  ): Promise<{ status: number; text: string }> {
+  ): Promise<{
+    status: number;
+    text: string;
+    headers: Record<string, string | string[] | undefined>;
+  }> {
     return new Promise((resolve, reject) => {
       const payload = JSON.stringify(body);
       const u = new URL(urlStr);
@@ -386,7 +467,11 @@ export class SalesplayService {
             data += chunk;
           });
           res.on('end', () =>
-            resolve({ status: res.statusCode ?? 0, text: data }),
+            resolve({
+              status: res.statusCode ?? 0,
+              text: data,
+              headers: res.headers,
+            }),
           );
         },
       );
@@ -759,6 +844,31 @@ export class SalesplayService {
       return null;
     }
   }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * `Retry-After` as milliseconds, or null when absent or unusable. The header
+ * is either a count of seconds or an HTTP date; both are capped, so a wrong
+ * or hostile value cannot park a pull run for hours.
+ */
+function retryAfterMs(
+  headers: Record<string, string | string[] | undefined>,
+): number | null {
+  const raw = headers['retry-after'];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (!value) return null;
+
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
+  }
+  const at = Date.parse(value);
+  if (Number.isNaN(at)) return null;
+  return Math.min(Math.max(at - Date.now(), 0), MAX_RETRY_AFTER_MS);
 }
 
 /** First value that is a non-empty string (accepts numbers), else null. */
