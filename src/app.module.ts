@@ -27,6 +27,7 @@ import { RewardsWorkflowModule } from './rewards-workflow/rewards-workflow.modul
 import { BentoModule } from './bento/bento.module';
 import { BentoVoucherModule } from './bento-vouchers/bento-voucher.module';
 import { MailerModule } from './mailer/mailer.module';
+import { SimulatorModule } from './simulator/simulator.module';
 
 @Module({
   imports: [
@@ -63,6 +64,8 @@ import { MailerModule } from './mailer/mailer.module';
     ReadinessModule,
     OrdersModule,
     AdminDashboardModule,
+    // Contributes nothing unless SIMULATOR_ENABLED=true on a non-production host.
+    SimulatorModule.register(),
   ],
   controllers: [HealthController],
 })

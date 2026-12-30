@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Moja Member Simulator</title>
+  <link rel="stylesheet" href="/sim/styles.css" />
+</head>
+<body>
+  <header class="top">
+    <h1>Moja Member Simulator</h1>
+    <span class="flag" id="flagPayments">payments …</span>
+    <span class="flag" id="flagOtp">otp …</span>
+    <span class="flag" id="flagEmail">email …</span>
+    <span class="flag" id="flagPush">push …</span>
+    <span class="flag" id="flagStaff">staff alert …</span>
+    <span class="spacer"></span>
+    <button class="ghost small" id="btnReset" title="Delete every member this console created">Reset members</button>
+  </header>
+  <div class="warnings" id="warnings"></div>
+
+  <main>
+    <!-- ------------------------------------------------ member -->
+    <section class="panel">
+      <h2>Member<span class="spacer"></span><span class="muted" id="memberBadge">nobody signed in</span></h2>
+      <div class="panel-body">
+        <fieldset class="group">
+          <legend>Sign up or switch</legend>
+          <div class="row">
+            <label class="field"><span>Name</span><input id="suName" value="Sim Member" /></label>
+            <label class="field"><span>Birthday</span><input id="suBirthday" type="date" /></label>
+          </div>
+          <label class="field"><span>Referral code of an existing member (optional)</span><input id="suReferral" placeholder="e.g. MOJA7X2" /></label>
+          <div class="actions">
+            <button id="btnSignUp">Sign up a new member</button>
+            <button class="ghost" id="btnSignOut">Sign out</button>
+          </div>
+          <label class="field" style="margin-top:10px"><span>Signed-up members</span>
+            <select id="memberPicker"><option value="">—</option></select>
+          </label>
+          <div class="actions">
+            <button class="ghost small" id="btnPinLogin">Sign in with PIN</button>
+            <span class="muted" style="align-self:center;font-size:12px">PIN is always 246810</span>
+          </div>
+        </fieldset>
+
+        <fieldset class="group" id="grpMember" disabled>
+          <legend>Account</legend>
+          <dl class="kv" id="memberState"></dl>
+          <p class="muted" style="font-size:11px;margin:6px 0 0">Wallet credits pay for orders; the rewards wallet is what gift codes credit.</p>
+          <div class="actions" style="margin-top:8px">
+            <button class="ghost small" id="btnRefresh">Refresh</button>
+            <button class="ghost small" id="btnRegisterDevice">Register a phone for push</button>
+            <button class="ghost small" id="btnUnregisterDevice">Forget phone</button>
+          </div>
+          <div class="row" style="margin-top:10px">
+            <label class="field"><span>Delivery address</span><input id="addrLine" value="12 Jalan Bangsar, Kuala Lumpur" /></label>
+          </div>
+          <div class="actions">
+            <button class="ghost small" id="btnAddAddress">Save address</button>
+            <button class="ghost small" id="btnListAddresses">List addresses</button>
+          </div>
+        </fieldset>
+
+        <fieldset class="group" id="grpOrder" disabled>
+          <legend>Place an order</legend>
+          <label class="field"><span>Product</span><select id="productPicker"></select></label>
+          <div class="row">
+            <label class="field"><span>Quantity</span><input id="orderQty" type="number" min="1" value="1" /></label>
+            <label class="field"><span>How it is received</span>
+              <select id="fulfilment">
+                <option value="IN_STORE">In store today</option>
+                <option value="PICKUP" selected>Pickup</option>
+                <option value="DELIVERY">Delivery</option>
+              </select>
+            </label>
+          </div>
+          <label class="field"><span>Pay with</span>
+            <select id="payWith">
+              <option value="channel">Card / e-wallet (demo)</option>
+              <option value="credits">Wallet credits</option>
+            </select>
+          </label>
+          <label class="field"><span>Apply a voucher (optional)</span><select id="voucherPicker"><option value="">—</option></select></label>
+          <label class="field"><span>Spend points at checkout (optional)</span><select id="checkoutRewardPicker"><option value="">—</option></select></label>
+          <div class="actions">
+            <button id="btnOrder">Place and pay</button>
+            <button class="ghost" id="btnOrderUnpaid">Place but do not pay</button>
+          </div>
+        </fieldset>
+
+        <fieldset class="group" id="grpMoney" disabled>
+          <legend>Wallet and in-store</legend>
+          <div class="row">
+            <label class="field"><span>Top up (RM)</span><input id="topupRm" type="number" min="1" value="50" /></label>
+            <label class="field"><span>In-store receipt (RM)</span><input id="receiptRm" type="number" min="1" value="45.90" step="0.10" /></label>
+          </div>
+          <div class="actions">
+            <button class="ghost small" id="btnTopUp">Top up wallet</button>
+            <button class="ghost small" id="btnReceipt">Post POS receipt</button>
+          </div>
+        </fieldset>
+
+        <fieldset class="group" id="grpRewards" disabled>
+          <legend>Rewards and gifts</legend>
+          <div class="actions">
+            <button class="ghost small" id="btnSeed">Seed reward fixtures</button>
+            <button class="ghost small" id="btnGiftVoucher">Gift RM20 voucher to this member</button>
+          </div>
+          <label class="field" style="margin-top:8px"><span>Spend points on a reward (voucher lands in the wallet)</span><select id="rewardPicker"><option value="">—</option></select></label>
+          <div class="actions"><button class="ghost small" id="btnRedeemReward">Redeem with points</button></div>
+          <p class="muted" style="font-size:12px;margin:6px 0 0">The other kind of points reward is spent at checkout — pick it in "Place an order".</p>
+          <div class="row" style="margin-top:8px">
+            <label class="field"><span>Gift code</span><input id="giftCode" placeholder="SIMGIFT…" /></label>
+          </div>
+          <div class="actions">
+            <button class="ghost small" id="btnNewGiftCode">Make an RM20 gift code</button>
+            <button class="ghost small" id="btnRedeemGift">Redeem gift code</button>
+          </div>
+        </fieldset>
+
+        <fieldset class="group" id="grpBento" disabled>
+          <legend>Bento meal plan</legend>
+          <label class="field"><span>Package</span><select id="bentoPackage"><option value="">load packages…</option></select></label>
+          <div class="actions">
+            <button class="ghost small" id="btnBentoPackages">Load packages</button>
+            <button class="ghost small" id="btnBentoQuote">Quote</button>
+            <button class="ghost small" id="btnBentoCheckout">Subscribe and pay</button>
+          </div>
+        </fieldset>
+      </div>
+    </section>
+
+    <!-- ------------------------------------------------ orders + ops -->
+    <section class="panel">
+      <h2>The member's orders<span class="spacer"></span></h2>
+      <div class="panel-body">
+        <table><thead><tr><th>#</th><th>Status</th><th>Total</th><th></th></tr></thead>
+          <tbody id="memberOrders"><tr><td colspan="4" class="empty">No orders yet.</td></tr></tbody>
+        </table>
+      </div>
+      <h2 style="border-top:1px solid var(--line)">Ops queue (the shop's screen)<span class="spacer"></span>
+        <button class="ghost small" id="btnQueue">Refresh</button>
+      </h2>
+      <div class="panel-body">
+        <div id="queue"><p class="empty">Queue not loaded.</p></div>
+      </div>
+      <h2 style="border-top:1px solid var(--line)">Activity</h2>
+      <div class="panel-body"><div id="log"></div></div>
+    </section>
+
+    <!-- ------------------------------------------------ notifications -->
+    <section class="panel">
+      <h2>Notifications sent<span class="spacer"></span>
+        <label class="muted" style="font-size:12px"><input type="checkbox" id="followFeed" checked style="width:auto" /> follow</label>
+        <button class="ghost small" id="btnClearFeed">Clear</button>
+      </h2>
+      <div class="feed" id="feed"><p class="empty" style="padding:0 14px">Nothing yet. Place an order.</p></div>
+    </section>
+  </main>
+
+  <script src="/sim/app.js"></script>
+</body>
+</html>

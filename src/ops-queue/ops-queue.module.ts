@@ -45,5 +45,6 @@ import { OpsApiKeyGuard } from './guards/ops-api-key.guard';
     OpsRedemptionsService,
     OpsApiKeyGuard,
   ],
+  exports: [OpsQueueService],
 })
 export class OpsQueueModule {}

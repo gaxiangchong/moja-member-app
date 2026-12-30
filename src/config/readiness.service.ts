@@ -171,6 +171,17 @@ export class ReadinessService implements OnApplicationBootstrap {
         : 'OPS_QUEUE_API_KEY unset — kitchen/ops screens cannot sign in.',
     );
 
+    // --- Simulator ----------------------------------------------------------
+    const simulator = envFlagTrue(this.config.get<string>('SIMULATOR_ENABLED'));
+    add(
+      'simulator_console',
+      'critical',
+      !production || !simulator,
+      simulator
+        ? 'SIMULATOR_ENABLED is ON — /sim can place orders, move them through the kitchen and grant points with no sign-in. Turn it off.'
+        : 'Simulator console off.',
+    );
+
     // --- Payments -----------------------------------------------------------
     const demo = this.payments.paymentsDemoModeEnabled();
     add(

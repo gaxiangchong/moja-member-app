@@ -27,6 +27,11 @@ import { SalesplayLiveSyncService } from './salesplay-live-sync.service';
     SalesplayPullService,
     SalesplayLiveSyncService,
   ],
-  exports: [SalesplayService, SalesplayPullService, SalesplayLiveSyncService],
+  exports: [
+    SalesplayService,
+    SalesplayWebhookService,
+    SalesplayPullService,
+    SalesplayLiveSyncService,
+  ],
 })
 export class SalesplayModule {}

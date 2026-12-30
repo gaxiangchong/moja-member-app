@@ -6,7 +6,13 @@ import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
   {
-    ignores: ['eslint.config.mjs'],
+    ignores: [
+      'eslint.config.mjs',
+      // The simulator console's page files: browser scripts served as-is, not
+      // part of the TypeScript project, so the type-aware rules cannot parse
+      // them. Checked with `node --check` instead.
+      'src/simulator/public/**',
+    ],
   },
   eslint.configs.recommended,
   ...tseslint.configs.recommendedTypeChecked,

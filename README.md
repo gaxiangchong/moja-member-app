@@ -326,6 +326,19 @@ See `docs/voucher-rewards-dashboard-guide.md` for:
 
 Sidebar visibility and the member **Shop** product list are documented there as well (`admin-dashboard.config.json`, `GET /shop/catalog/products`).
 
+## Simulator console
+
+Set `SIMULATOR_ENABLED=true` (with `PAYMENTS_DEMO_MODE=true` and
+`OTP_DELIVERY_MODE=mock`) and open `/sim`: a development-only page that drives
+the whole member journey — sign-up, ordering, the kitchen queue, wallet,
+rewards, gifting, bento — and shows every email, WhatsApp template and push
+that the shop and the member would receive, with the full body, whether or not
+a transport is configured. It is refused in production. See
+**[docs/simulator.md](docs/simulator.md)**.
+
+`scripts/loyalty-journey.mjs` is its non-interactive counterpart: a PASS/FAIL
+run over the loyalty and rewards rules.
+
 ## Deployment
 
 For a step-by-step runbook (API, PostgreSQL / Prisma, `client-web`, `ops-queue-web`, CORS, env vars, health checks, and rollback), see **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**. Feature-flag and shop SSO rollout steps are in **[docs/rollout-checklist.md](docs/rollout-checklist.md)**.
