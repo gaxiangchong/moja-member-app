@@ -25,6 +25,10 @@ export type OrderNotice = {
   emailSubject: string;
   emailText: string;
   emailHtml: string;
+  /** Push notification headline; the same words as the email subject. */
+  pushTitle: string;
+  /** Push notification body: one short line, no greeting and no link. */
+  pushBody: string;
 };
 
 const SHOP_TZ = 'Asia/Kuala_Lumpur';
@@ -82,6 +86,8 @@ export function buildOrderNotice(input: OrderNoticeInput): OrderNotice {
     emailSubject: subjectFor(input),
     emailText: text,
     emailHtml: html,
+    pushTitle: subjectFor(input),
+    pushBody: detail,
   };
 }
 

@@ -1,5 +1,7 @@
 import { ConfigService } from '@nestjs/config';
+import { CustomerDevicesService } from './customer-devices.service';
 import { EmailService } from './email.service';
+import { PushService } from './push.service';
 import { OrderNotificationService } from './order-notification.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { WhatsappMessagingService } from './whatsapp-messaging.service';
@@ -19,6 +21,7 @@ function orderRow(overrides: Record<string, unknown> = {}) {
     scheduledDate: null,
     scheduledSlot: null,
     cancelReason: null,
+    customerId: 'cust-1',
     customer: {
       displayName: 'Ada',
       phoneE164: '+60123456789',
@@ -35,6 +38,9 @@ function service(opts: {
   emailConfigured?: boolean;
   sendTemplate?: jest.Mock;
   sendEmail?: jest.Mock;
+  pushConfigured?: boolean;
+  deviceTokens?: string[];
+  sendPush?: jest.Mock;
 }) {
   const prisma = {
     customerOrder: {
@@ -53,13 +59,27 @@ function service(opts: {
     sendUtilityTemplate:
       opts.sendTemplate ?? jest.fn().mockResolvedValue(undefined),
   } as unknown as WhatsappMessagingService;
+  const sendPush =
+    opts.sendPush ?? jest.fn().mockResolvedValue({ sent: 1, staleTokens: [] });
+  const push = {
+    isConfigured: jest.fn().mockReturnValue(opts.pushConfigured ?? false),
+    send: sendPush,
+  } as unknown as PushService;
+  const forget = jest.fn().mockResolvedValue(undefined);
+  const tokensFor = jest.fn().mockResolvedValue(opts.deviceTokens ?? []);
+  const devices = {
+    tokensFor,
+    forget,
+  } as unknown as CustomerDevicesService;
   const svc = new OrderNotificationService(
     prisma,
     email,
     whatsapp,
     configFrom(opts.env ?? {}),
+    push,
+    devices,
   );
-  return { svc, email, whatsapp };
+  return { svc, email, whatsapp, push, devices, sendPush, forget, tokensFor };
 }
 
 describe('OrderNotificationService', () => {
@@ -148,5 +168,81 @@ describe('OrderNotificationService', () => {
 
     await expect(svc.notify('order-1', 'cancelled')).resolves.toBe('none');
     expect(sendEmail).not.toHaveBeenCalled();
+  });
+
+  describe('push notifications', () => {
+    it('pushes to the app as well as sending the WhatsApp template', async () => {
+      const sendTemplate = jest.fn().mockResolvedValue(undefined);
+      const { svc, sendPush } = service({
+        env: { WHATSAPP_ORDER_READY_TEMPLATE_NAME: 'order_ready' },
+        sendTemplate,
+        pushConfigured: true,
+        deviceTokens: ['tok-a', 'tok-b'],
+      });
+
+      await expect(svc.notify('order-1', 'ready')).resolves.toBe('whatsapp');
+      expect(sendTemplate).toHaveBeenCalledTimes(1);
+      expect(sendPush).toHaveBeenCalledWith(
+        ['tok-a', 'tok-b'],
+        expect.objectContaining({
+          label: 'order_ready',
+          title: 'Order #42 is ready for pickup',
+          data: { tab: 'orders', orderNumber: '42' },
+        }),
+      );
+    });
+
+    it('pushes a placed order even though no message is sent', async () => {
+      const sendEmail = jest.fn();
+      const { svc, sendPush } = service({
+        order: orderRow({ status: 'placed' }),
+        sendEmail,
+        pushConfigured: true,
+        deviceTokens: ['tok-a'],
+      });
+
+      // The receipt email is the placed confirmation, so the channel is 'none'
+      // — but the app install still gets told.
+      await expect(svc.notify('order-1', 'placed')).resolves.toBe('none');
+      expect(sendEmail).not.toHaveBeenCalled();
+      expect(sendPush).toHaveBeenCalledTimes(1);
+    });
+
+    it('drops tokens FCM reports as dead', async () => {
+      const sendPush = jest
+        .fn()
+        .mockResolvedValue({ sent: 1, staleTokens: ['tok-b'] });
+      const { svc, forget } = service({
+        pushConfigured: true,
+        deviceTokens: ['tok-a', 'tok-b'],
+        sendPush,
+      });
+
+      await svc.notify('order-1', 'ready');
+      expect(forget).toHaveBeenCalledWith(['tok-b']);
+    });
+
+    it('does not look up tokens when Firebase is not configured', async () => {
+      const { svc, tokensFor, sendPush } = service({ pushConfigured: false });
+
+      await svc.notify('order-1', 'ready');
+      expect(tokensFor).not.toHaveBeenCalled();
+      expect(sendPush).not.toHaveBeenCalled();
+    });
+
+    it('still sends the message when the push fails', async () => {
+      const sendEmail = jest.fn().mockResolvedValue(true);
+      const sendPush = jest.fn().mockRejectedValue(new Error('FCM down'));
+      const { svc } = service({
+        whatsappConfigured: false,
+        sendEmail,
+        pushConfigured: true,
+        deviceTokens: ['tok-a'],
+        sendPush,
+      });
+
+      await expect(svc.notify('order-1', 'ready')).resolves.toBe('email');
+      expect(sendEmail).toHaveBeenCalledTimes(1);
+    });
   });
 });

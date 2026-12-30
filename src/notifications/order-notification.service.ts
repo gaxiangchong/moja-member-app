@@ -2,7 +2,9 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
 import { EmailService } from './email.service';
+import { CustomerDevicesService } from './customer-devices.service';
 import { buildOrderNotice, type OrderNoticeKind } from './order-notice';
+import { PushService } from './push.service';
 import { buildStaffOrderAlert } from './staff-order-alert';
 import {
   WhatsappMessagingService,
@@ -34,6 +36,12 @@ const TEMPLATE_ENV: Record<OrderNoticeKind, { meta: string; twilio: string }> =
  * `ready` and `cancelled` go out by email. `placed` does not send a second
  * email — the payment receipt already confirms the order.
  *
+ * A push notification goes to the member's app installs as well as, not
+ * instead of, whichever of those is used: the app is the reason the member
+ * gets told without waiting on template approval, and someone reading it on
+ * their phone should not also be denied the email on their laptop. The
+ * returned channel therefore still names the messaging channel only.
+ *
  * Never throws. A missed message must not roll back a kitchen status change
  * or a captured payment.
  */
@@ -46,6 +54,8 @@ export class OrderNotificationService {
     private readonly email: EmailService,
     private readonly whatsapp: WhatsappMessagingService,
     private readonly config: ConfigService,
+    private readonly push: PushService,
+    private readonly devices: CustomerDevicesService,
   ) {}
 
   /** True when this event has an approved template id for the active provider. */
@@ -71,6 +81,7 @@ export class OrderNotificationService {
           scheduledDate: true,
           scheduledSlot: true,
           cancelReason: true,
+          customerId: true,
           customer: {
             select: {
               displayName: true,
@@ -106,6 +117,14 @@ export class OrderNotificationService {
         scheduledSlot: order.scheduledSlot,
         cancelReason: order.cancelReason,
         ordersUrl: this.ordersUrl(),
+      });
+
+      // Sent alongside the messaging channel below, not as an alternative to
+      // it, and awaited so a failure is logged against this order.
+      await this.notifyDevices(order.customerId, kind, {
+        title: notice.pushTitle,
+        body: notice.pushBody,
+        orderNumber: order.orderNumber,
       });
 
       const phone = order.customer.phoneE164?.trim();
@@ -172,6 +191,40 @@ export class OrderNotificationService {
         }`,
       );
       return 'none';
+    }
+  }
+
+  /**
+   * Pushes an order notice to the member's app installs. Tokens FCM reports as
+   * dead are dropped, so an uninstalled app stops being tried. Never throws.
+   */
+  private async notifyDevices(
+    customerId: string,
+    kind: OrderNoticeKind,
+    notice: { title: string; body: string; orderNumber: number },
+  ): Promise<void> {
+    try {
+      if (!this.push.isConfigured()) return;
+      const tokens = await this.devices.tokensFor(customerId);
+      if (tokens.length === 0) return;
+      const result = await this.push.send(tokens, {
+        label: `order_${kind}`,
+        title: notice.title,
+        body: notice.body,
+        // Replayed by the app as query parameters, so a tap lands on the same
+        // screen a deep link to the order would.
+        data: {
+          tab: 'orders',
+          orderNumber: String(notice.orderNumber),
+        },
+      });
+      await this.devices.forget(result.staleTokens);
+    } catch (err) {
+      this.logger.warn(
+        `Order ${kind} push failed for customer ${customerId}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
     }
   }
 
