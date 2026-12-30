@@ -126,3 +126,84 @@ is no API for it. `scripts/loyalty-journey.mjs` records the same gap.
 `scripts/loyalty-journey.mjs` is the other half of this: a non-interactive
 PASS/FAIL run over the loyalty and rewards rules, for CI. Use the console to
 explore and to watch notifications; use the script to assert.
+
+## Running it against a live `.env`
+
+The flags above assume a clean dev box. On a machine whose `.env` holds real
+credentials — a live Resend key, a SalesPlay token — two more overrides keep a
+simulated run from reaching the outside world:
+
+```
+RESEND_API_KEY=' '      # a space, not empty: see below
+SALESPLAY_ENABLED=false
+```
+
+`SALESPLAY_ENABLED` is the one that bites. Sign-up calls `syncToSalesplay`, so
+without it **every simulated member is created in the real POS**. The inbound
+webhook is gated separately on `SALESPLAY_WEBHOOK_TOKEN`, so turning this off
+does not break the console's in-store receipt button — only the outbound push.
+
+The space in `RESEND_API_KEY` is deliberate. `isConfigured()` trims before
+testing, so a space reads as unset; but in PowerShell `$env:X = ''` *deletes*
+the variable, and dotenv would then load the real key from `.env`. A space is
+the value that survives the shell and still counts as absent.
+
+## Testing the Android app against it
+
+The console is server-side, so the Android app is simply another client of the
+same API. The useful arrangement is the phone as the member and `/sim` on a
+desktop as the kitchen and the notification feed.
+
+Three things have to line up.
+
+**1. The phone must reach the API.** `localhost` means the phone itself, so the
+build has to carry the dev machine's LAN address. `npm run build:lan` does
+that, reading `client-web/.env.lan.local` — copy `.env.lan.example` and put
+your own address in it.
+
+This mode exists because `--mode native` refuses plain http and localhost. That
+guard is right for a release build, where a wrong value ships to phones and
+costs a new Play release; `lan` is a debug build that never leaves the desk.
+
+**2. Android must allow cleartext.** Since API 28 it refuses plain http. The
+permission lives in `android/app/src/debug/`, a source set the manifest merger
+applies to debug builds only, so it cannot reach a release APK. Add your
+machine to the domain list there as well — it takes a literal address or
+hostname, not a CIDR range.
+
+**3. CORS must know the WebView's origin.** The app does not report
+`localhost`: with `androidScheme: 'https'` and the Capacitor hostname, every
+request carries `Origin: https://app.mojamaison.com`. Add it to
+`CLIENT_WEB_ORIGIN` or the app gets nothing but failed preflights.
+
+Then:
+
+```
+npm run cap:sync:lan --prefix client-web   # build with the LAN URL and sync
+npm run android:open                       # open in Android Studio, run debug
+```
+
+### What works on the phone, and what does not
+
+Sign-up through the real OTP flow, PIN login, the catalog, and checkout —
+demo payments show an in-app confirm screen instead of opening a Custom Tab,
+so an order completes without leaving the app. It then appears in the `/sim`
+queue, and the member's view updates as the kitchen moves it.
+
+**Push will not arrive.** There is no Firebase project and no
+`google-services.json`, so the app never gets a token and the server has
+nothing to send to. The feed still shows each push with its body, marked *not
+sent* — the server's decision is verifiable, the phone's tray stays empty.
+This is the one thing a real device is most wanted for.
+
+**The deep-link return is not exercised either**, for the same reason the
+checkout is convenient: demo mode never opens the Custom Tab. That path needs
+a real Xendit test payment.
+
+### One gotcha
+
+A member signed up *on the phone* is not tagged `simulator`, so it will not
+appear in the console's picker and **Reset members will not delete it**. Go the
+other way: create the member in the console, then sign in on the phone with
+that number and PIN `246810`. The phone then drives a member the console
+already tracks and can clean up.

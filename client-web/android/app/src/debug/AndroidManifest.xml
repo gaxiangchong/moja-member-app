@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Debug overlay. The manifest merger applies this on top of the main manifest
+  for debug builds only, so the cleartext exception it points at cannot reach
+  a release APK: a release build keeps Android's default, which forbids
+  cleartext outright.
+
+  The main manifest sets no networkSecurityConfig, so this adds the attribute
+  rather than overriding one — no tools:replace needed.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application android:networkSecurityConfig="@xml/network_security_config" />
+</manifest>

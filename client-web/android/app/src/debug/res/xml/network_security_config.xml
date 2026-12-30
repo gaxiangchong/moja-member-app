@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Debug builds only. This file lives in the `debug` source set, so the manifest
+  merger never puts it in a release APK: a release build keeps Android's
+  default, which forbids cleartext outright.
+
+  Why it is needed: testing the app against the simulator means pointing it at
+  the API on a developer's own machine, over the LAN. That is plain http, and
+  since API 28 Android blocks cleartext unless a domain is listed here.
+
+  Add your machine's LAN address below. A hostname or literal IP both work;
+  a CIDR range does not, so each machine needs its own line.
+-->
+<network-security-config>
+  <domain-config cleartextTrafficPermitted="true">
+    <!-- The dev machine the app talks to. Change this to yours. -->
+    <domain includeSubdomains="false">192.168.68.105</domain>
+    <!-- The Android emulator's alias for the host machine. -->
+    <domain includeSubdomains="false">10.0.2.2</domain>
+    <domain includeSubdomains="false">localhost</domain>
+  </domain-config>
+</network-security-config>

@@ -14,6 +14,9 @@ build/
 !client-web/.env.production
 # Android (Capacitor) build config — public URLs only, safe to commit.
 !client-web/.env.native
+# Template for the LAN build used to test the app against a dev API.
+# Placeholder address only; the real one goes in .env.lan.local, which stays ignored.
+!client-web/.env.lan.example
 
 # Local import/export files (repo root only — not **/data/ e.g. client-web/src/shop/data)
 /data/
