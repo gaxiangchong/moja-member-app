@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Android auto-backup, API 26–30 (`android:fullBackupContent`).
+
+    CapacitorStorage.xml is the Preferences file, and it holds the session
+    token. Backed up, it would be restored onto a different device and sign
+    that device in as the member with no authentication at all — the token is
+    a bearer credential, so possession is the whole of it.
+
+    Everything else is still backed up; there is nothing else here worth
+    excluding, and the member signs back in with their phone number and PIN.
+-->
+<full-backup-content>
+    <exclude domain="sharedpref" path="CapacitorStorage.xml" />
+</full-backup-content>

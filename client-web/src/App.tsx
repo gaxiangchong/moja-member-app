@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from 'react';
 import './App.css';
@@ -51,7 +52,13 @@ import {
   startBackButton,
   useBackHandler,
 } from './platform/backButton';
-import { hideSplashScreen, isNative, publicWebOrigin } from './platform';
+import {
+  hideSplashScreen,
+  isNative,
+  legalPageUrl,
+  publicWebOrigin,
+} from './platform';
+import { openExternalUrl } from './platform/externalUrl';
 import { onAppResume, startDeepLinks } from './platform/deepLinks';
 import {
   appVersionLabel,
@@ -1374,6 +1381,19 @@ function App() {
     }
   };
 
+  // Terms and Privacy live on the website. Inside the shell they have to open
+  // in a Custom Tab: letting the WebView navigate would replace the app with a
+  // web page and strand the session behind it, the same problem the payment
+  // redirect has.
+  const handleLegalLink = useCallback(
+    (e: ReactMouseEvent<HTMLAnchorElement>) => {
+      if (!isNative()) return;
+      e.preventDefault();
+      void openExternalUrl(e.currentTarget.href);
+    },
+    [],
+  );
+
   const handleLogout = () => {
     // Stop notifying this phone before the token goes, or a shared device keeps
     // showing the previous member's orders. Sent while the session is still
@@ -2101,8 +2121,22 @@ function App() {
 
             <p className="authLegal">
               By continuing you agree to our{' '}
-              <a href="/terms" className="authLegalLink">Terms</a> and{' '}
-              <a href="/privacy" className="authLegalLink">Privacy Policy</a>.
+              <a
+                href={legalPageUrl('/terms')}
+                className="authLegalLink"
+                onClick={handleLegalLink}
+              >
+                Terms
+              </a>{' '}
+              and{' '}
+              <a
+                href={legalPageUrl('/privacy')}
+                className="authLegalLink"
+                onClick={handleLegalLink}
+              >
+                Privacy Policy
+              </a>
+              .
             </p>
           </div>
         </main>

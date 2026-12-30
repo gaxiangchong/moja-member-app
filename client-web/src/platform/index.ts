@@ -33,6 +33,22 @@ export function publicWebOrigin(): string {
 }
 
 /**
+ * A page that lives on the website, not in the app bundle — the Terms and the
+ * Privacy Policy.
+ *
+ * In a browser these stay relative, exactly as before. Inside the shell a
+ * relative link resolves against the Capacitor origin, which serves only the
+ * bundled assets, so `/privacy` would simply fail to load: no page, and a dead
+ * legal link is both a bad look to a member and a routine Play review
+ * rejection. Pointed at the public web host, it opens in a Custom Tab over the
+ * app, which is also where the published policy actually is.
+ */
+export function legalPageUrl(path: '/terms' | '/privacy'): string {
+  if (!isNative()) return path;
+  return `${publicWebOrigin()}${path}`;
+}
+
+/**
  * Native chrome that has to be told the app is ready. The splash screen is
  * configured to auto-hide as a safety net (a crash before first paint would
  * otherwise leave it up forever); hiding it explicitly once React has painted
