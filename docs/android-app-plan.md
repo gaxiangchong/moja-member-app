@@ -6,13 +6,31 @@ app, same codebase as the member web app. This is the Phase 5 item from
 19 Sep 2026: **Capacitor wrap of `client-web`; `mobile/` (Expo) is not developed
 further.**
 
-Status: **Phases A, B and C are built.** The shell runs the member web app, and
+Status: **Phases A–D are built, as far as this repository can take them.** The
+shell runs the member web app, and
 the five problems in §3 are each addressed: service worker and install banner
 skipped on native, token in Preferences, hardware back resolved against the UI,
 payment in a Custom Tab with a deep-link return, and the WebView origin fixed.
 Order notices also go out as push notifications, to every install the member is
-signed in to. Nothing has been compiled into an APK or run on a device yet.
-Phases D and E are still plan only.
+signed in to. Release signing, versioning and the Data safety answers are in
+place. Nothing has been compiled into an APK or run on a device yet. Phase E is
+still plan only.
+
+**Outstanding from Phase D — needs an account, a key, or a decision:**
+
+- **There is no account-deletion route, and Play requires one** — in the app
+  *and* at a public URL — for any app with accounts. It will block release. It
+  is not only code: a member with a wallet balance, issued vouchers and POS
+  receipts cannot simply be deleted, so what is anonymised and what is kept for
+  accounting needs a business decision first. See `DATA_SAFETY.md`.
+- **The upload keystore does not exist.** `client-web/android/RELEASE.md` has
+  the command and, more importantly, what happens if it is ever lost. Enrol in
+  Play App Signing at the same time — that is the only thing that makes a lost
+  upload key recoverable, and it is also where the App Links fingerprint comes
+  from.
+- **`/terms` and `/privacy` are not published.** The in-app links now point at
+  the public web host instead of resolving inside the WebView, where they could
+  only fail; the pages themselves still have to exist before submission.
 
 **Outstanding from Phase C — needs a Google account or a device:**
 
@@ -351,24 +369,39 @@ Notes on what was not used:
   prompt; asking a browser for notification permission on top of that is how a
   site gets muted. Every function in `platform/push.ts` is a no-op on web.
 
-### Phase D — Play release (3–5 days, mostly waiting)
+### Phase D — Play release (3–5 days, mostly waiting) — **repo side built**
 
-1. Release signing: generate a keystore, keep it **out of the repo** and backed
-   up (losing it means never updating the app again); `keystore.properties` +
-   `signingConfigs` in `app/build.gradle`, both gitignored. Enrol in Play App
-   Signing.
-2. `versionCode` / `versionName` in `app/build.gradle` — decide the scheme now
-   (e.g. `versionName` tracks the web release, `versionCode` monotonic integer).
-3. Confirm `targetSdkVersion` meets Play's current target-API requirement
-   (check the Play Console policy page at release time — it moves every August)
-   and that the Capacitor major we install supports it.
-4. Play Console: listing, screenshots from the device build, privacy policy URL,
-   **Data safety form** — this one needs real care: the app collects phone
-   number, email, name, birthday, address, and payment is handled by Xendit.
-   Declare it accurately against what the API actually stores.
+1. **Done, minus the key itself.** `app/build.gradle` reads a gitignored
+   `keystore.properties` (`keystore.properties.example` shows the format) and
+   signs the release build from it. Both the file and `*.jks` are gitignored,
+   and the config is conditional: without a key the project still builds and
+   says why, so CI and a fresh clone are not blocked. Generating the keystore
+   and enrolling in Play App Signing is in `RELEASE.md`.
+2. **Done.** `appVersionName` and `appVersionCode` are single-sourced in
+   `variables.gradle`, where `App.getInfo()` and the Play upload both see the
+   same value. The scheme is written down next to them.
+3. **Confirmed.** AGP 9 defaults an app's `targetSdk` to `compileSdk`, which is
+   37 here, so the Capacitor template's omission is correct and nothing needs
+   setting. `RELEASE.md` records how to verify it on the first real build.
+4. **Answers prepared.** `DATA_SAFETY.md` works the form out from the schema
+   and every outbound call in `src/`: what is collected, what each of Xendit,
+   SalesPlay, Meta/Twilio, Resend and Firebase actually receives, and why card
+   details are not ours to declare. It also names the account-deletion gap.
 5. Internal testing track → closed testing with staff → production.
 6. `npx cap build android --androidreleasetype AAB`, upload, iterate on review
    feedback.
+
+Also done here, because a release is where they would have bitten:
+
+- **The session token is excluded from Android backup and device transfer.**
+  `allowBackup` is true, so the Preferences file holding the token would have
+  been copied to Google Drive and restored onto a different phone — signing
+  that phone in as the member with no authentication, because a bearer token is
+  all it takes. Both `backup_rules.xml` (API 26–30) and
+  `data_extraction_rules.xml` (API 31+) exclude it; nothing else is excluded.
+- **The in-app Terms and Privacy links** resolved against the Capacitor origin,
+  which serves only bundled assets, so inside the app they could not load at
+  all. They now open the public web host in a Custom Tab.
 
 ### Phase E — Housekeeping
 
