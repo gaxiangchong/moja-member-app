@@ -49,8 +49,12 @@ function service(opts: {
         .mockResolvedValue(opts.order === undefined ? orderRow() : opts.order),
     },
   } as unknown as PrismaService;
+  const emailConfigured = opts.emailConfigured ?? true;
   const email = {
-    isConfigured: jest.fn().mockReturnValue(opts.emailConfigured ?? true),
+    isConfigured: jest.fn().mockReturnValue(emailConfigured),
+    // Real EmailService returns isConfigured() || tap.enabled; the tap is off
+    // in these tests, so the two answers are the same.
+    shouldAttempt: jest.fn().mockReturnValue(emailConfigured),
     getSubjectPrefix: jest.fn().mockReturnValue('Moja Maison'),
     send: opts.sendEmail ?? jest.fn().mockResolvedValue(true),
   } as unknown as EmailService;
@@ -61,8 +65,12 @@ function service(opts: {
   } as unknown as WhatsappMessagingService;
   const sendPush =
     opts.sendPush ?? jest.fn().mockResolvedValue({ sent: 1, staleTokens: [] });
+  const pushConfigured = opts.pushConfigured ?? false;
   const push = {
-    isConfigured: jest.fn().mockReturnValue(opts.pushConfigured ?? false),
+    isConfigured: jest.fn().mockReturnValue(pushConfigured),
+    // Real PushService returns isConfigured() || tap.enabled; the tap is off
+    // in these tests, so the two answers are the same.
+    shouldAttempt: jest.fn().mockReturnValue(pushConfigured),
     send: sendPush,
   } as unknown as PushService;
   const forget = jest.fn().mockResolvedValue(undefined);

@@ -105,7 +105,7 @@ export class VoucherIssueMailerService
         data: { issueEmailStatus: ISSUE_EMAIL.SKIPPED, issueEmailAt: now },
       });
       // Nothing can be sent yet; leave the queue for when email is set up.
-      if (!this.email.isConfigured()) return 0;
+      if (!this.email.shouldAttempt()) return 0;
 
       const due = await this.prisma.voucher.findMany({
         where: {
@@ -197,6 +197,8 @@ export class VoucherIssueMailerService
       html: rendered.html,
       text: rendered.text,
       from: this.mailer.marketingFrom(),
+      label: 'voucher_issued',
+      audience: 'member',
     });
     if (!ok) {
       this.logger.warn(`Voucher email to customer ${v.customer.id} failed.`);

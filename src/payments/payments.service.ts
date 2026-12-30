@@ -1169,6 +1169,13 @@ export class PaymentsService {
       where: { id: orderId },
       include: { lines: { orderBy: { id: 'asc' } } },
     });
+    // The same receipt the Xendit webhook sends once a real payment is
+    // captured. Without it the demo path confirms nothing to the member: the
+    // `placed` notice deliberately stays quiet because the receipt is the
+    // confirmation. Fire-and-forget, as on the webhook path.
+    // No payment intent exists on this path, so the receipt falls back to the
+    // order's own id as the reference and omits the payment method.
+    void this.receiptEmail.sendShopOrderReceipt({ orderId });
     return {
       order: {
         id: refreshed.id,

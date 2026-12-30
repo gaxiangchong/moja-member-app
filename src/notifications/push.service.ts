@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { NotificationTapService } from './notification-tap.service';
 import { createSign } from 'node:crypto';
 
 /** One notification, already written for the member. */
@@ -56,10 +57,22 @@ export class PushService {
   /** Shared across concurrent sends so one mint serves them all. */
   private pendingToken: Promise<string | null> | null = null;
 
-  constructor(private readonly config: ConfigService) {}
+  constructor(
+    private readonly config: ConfigService,
+    private readonly tap: NotificationTapService,
+  ) {}
 
   isConfigured(): boolean {
     return this.serviceAccount() !== null;
+  }
+
+  /**
+   * Whether a caller that would otherwise skip on `isConfigured()` should go
+   * ahead and call `send` anyway. True in the simulator, so an unconfigured
+   * Firebase project still reports the push it would have sent.
+   */
+  shouldAttempt(): boolean {
+    return this.isConfigured() || this.tap.enabled;
   }
 
   /**
@@ -74,16 +87,42 @@ export class PushService {
     const unique = [...new Set(tokens.map((t) => t.trim()).filter(Boolean))];
     if (unique.length === 0) return { sent: 0, staleTokens: [] };
 
+    const outcome = await this.deliver(unique, message);
+    this.tap.record({
+      channel: 'push',
+      audience: 'member',
+      to: `${unique.length} device(s)`,
+      label: message.label,
+      subject: message.title,
+      text: message.body,
+      delivered: outcome.result.sent > 0,
+      detail: outcome.detail,
+    });
+    return outcome.result;
+  }
+
+  private async deliver(
+    unique: string[],
+    message: PushMessage,
+  ): Promise<{ result: PushSendResult; detail: string | null }> {
     const account = this.serviceAccount();
     if (!account) {
       this.logger.warn(
         `Push ${message.label} skipped: no Firebase service account configured.`,
       );
-      return { sent: 0, staleTokens: [] };
+      return {
+        result: { sent: 0, staleTokens: [] },
+        detail: 'Not sent: no Firebase service account configured.',
+      };
     }
 
     const token = await this.getAccessToken(account);
-    if (!token) return { sent: 0, staleTokens: [] };
+    if (!token) {
+      return {
+        result: { sent: 0, staleTokens: [] },
+        detail: 'Not sent: could not mint an FCM access token.',
+      };
+    }
 
     const results = await Promise.all(
       unique.map((device) =>
@@ -98,7 +137,13 @@ export class PushService {
         `Push ${message.label} sent to ${sent}/${unique.length} device(s).`,
       );
     }
-    return { sent, staleTokens };
+    return {
+      result: { sent, staleTokens },
+      detail:
+        sent === unique.length
+          ? null
+          : `${sent}/${unique.length} delivered; ${staleTokens.length} token(s) dead.`,
+    };
   }
 
   private async sendOne(

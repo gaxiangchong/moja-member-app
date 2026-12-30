@@ -58,6 +58,7 @@ describe('OrderNotificationService staff alert', () => {
       } as never,
       {
         isConfigured: () => emailConfigured,
+        shouldAttempt: () => emailConfigured,
         getSubjectPrefix: () => '[Moja]',
         send,
       } as never,

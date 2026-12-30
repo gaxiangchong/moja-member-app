@@ -5,7 +5,12 @@ import { EmailService } from './email.service';
 
 interface SendShopOrderReceiptInput {
   orderId: string;
-  paymentIntentId: string;
+  /**
+   * Absent on a demo-mode payment, which places the order without an intent.
+   * Only the currency, channel label and reference come from it, and each has
+   * a fallback, so the receipt is the same minus the payment method.
+   */
+  paymentIntentId?: string | null;
 }
 
 interface SendWalletTopUpReceiptInput {
@@ -36,7 +41,7 @@ export class ReceiptEmailService {
 
   async sendShopOrderReceipt(input: SendShopOrderReceiptInput): Promise<void> {
     try {
-      if (!this.email.isConfigured()) {
+      if (!this.email.shouldAttempt()) {
         this.logger.warn(
           `Skipping shop order receipt for order ${input.orderId}: email transport not configured.`,
         );
@@ -62,9 +67,11 @@ export class ReceiptEmailService {
         return;
       }
 
-      const intent = await this.prisma.paymentIntent.findUnique({
-        where: { id: input.paymentIntentId },
-      });
+      const intent = input.paymentIntentId
+        ? await this.prisma.paymentIntent.findUnique({
+            where: { id: input.paymentIntentId },
+          })
+        : null;
 
       const currency = intent?.currency || 'MYR';
       const channelLabel = this.formatChannelLabel(intent?.channelCode);
@@ -174,7 +181,14 @@ export class ReceiptEmailService {
         .filter((line) => line !== null)
         .join('\n');
 
-      await this.email.send({ to: recipient, subject, html, text });
+      await this.email.send({
+        to: recipient,
+        subject,
+        html,
+        text,
+        label: 'receipt_shop_order',
+        audience: 'member',
+      });
     } catch (err) {
       this.logger.error(
         `sendShopOrderReceipt failed for order ${input.orderId}: ${
@@ -188,7 +202,7 @@ export class ReceiptEmailService {
     input: SendWalletTopUpReceiptInput,
   ): Promise<void> {
     try {
-      if (!this.email.isConfigured()) {
+      if (!this.email.shouldAttempt()) {
         this.logger.warn(
           `Skipping wallet top-up receipt for intent ${input.paymentIntentId}: email transport not configured.`,
         );
@@ -272,7 +286,14 @@ export class ReceiptEmailService {
         .filter((line) => line !== null)
         .join('\n');
 
-      await this.email.send({ to: recipient, subject, html, text });
+      await this.email.send({
+        to: recipient,
+        subject,
+        html,
+        text,
+        label: 'receipt_wallet_topup',
+        audience: 'member',
+      });
     } catch (err) {
       this.logger.error(
         `sendWalletTopUpReceipt failed for intent ${input.paymentIntentId}: ${
@@ -286,7 +307,7 @@ export class ReceiptEmailService {
     input: SendBentoSubscriptionReceiptInput,
   ): Promise<void> {
     try {
-      if (!this.email.isConfigured()) {
+      if (!this.email.shouldAttempt()) {
         this.logger.warn(
           `Skipping bento receipt for subscription ${input.subscriptionId}: email transport not configured.`,
         );
@@ -415,7 +436,14 @@ export class ReceiptEmailService {
         .filter((line) => line !== null)
         .join('\n');
 
-      await this.email.send({ to: recipient, subject, html, text });
+      await this.email.send({
+        to: recipient,
+        subject,
+        html,
+        text,
+        label: 'receipt_bento_subscription',
+        audience: 'member',
+      });
     } catch (err) {
       this.logger.error(
         `sendBentoSubscriptionReceipt failed for subscription ${input.subscriptionId}: ${
@@ -436,7 +464,7 @@ export class ReceiptEmailService {
     input: SendBentoSubscriptionReceiptInput,
   ): Promise<void> {
     try {
-      if (!this.email.isConfigured()) {
+      if (!this.email.shouldAttempt()) {
         this.logger.warn(
           `Skipping bento admin notification for subscription ${input.subscriptionId}: email transport not configured.`,
         );
@@ -542,7 +570,14 @@ export class ReceiptEmailService {
         ...details.map(([label, value]) => `- ${label}: ${value}`),
       ].join('\n');
 
-      await this.email.send({ to: recipient, subject, html, text });
+      await this.email.send({
+        to: recipient,
+        subject,
+        html,
+        text,
+        label: 'bento_admin_alert',
+        audience: 'staff',
+      });
     } catch (err) {
       this.logger.error(
         `sendBentoAdminNotification failed for subscription ${input.subscriptionId}: ${

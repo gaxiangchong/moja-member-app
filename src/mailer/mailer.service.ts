@@ -360,6 +360,8 @@ export class MailerService implements OnModuleInit, OnModuleDestroy {
       html: rendered.html,
       text: rendered.text,
       from: this.marketingFrom(),
+      label: 'campaign_test_send',
+      audience: 'staff',
     });
     if (!ok) {
       throw new BadRequestException(
@@ -543,6 +545,8 @@ export class MailerService implements OnModuleInit, OnModuleDestroy {
           html: rendered.html,
           text: rendered.text,
           from,
+          label: 'campaign_send',
+          audience: 'member',
         });
         if (ok) {
           sent += 1;

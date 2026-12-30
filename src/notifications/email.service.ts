@@ -1,5 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import {
+  NotificationTapService,
+  type TappedAudience,
+} from './notification-tap.service';
 
 type ResendSendResponse = {
   id?: string;
@@ -16,6 +20,10 @@ export interface SendEmailOptions {
   text: string;
   /** Optional override for the From header. Falls back to RECEIPT_EMAIL_FROM, then OTP_EMAIL_FROM. */
   from?: string;
+  /** Event name for the simulator feed, e.g. staff_order_alert. Not sent. */
+  label?: string;
+  /** Who this is for, for the simulator feed. Not sent. */
+  audience?: TappedAudience;
 }
 
 /**
@@ -35,7 +43,10 @@ export interface SendEmailOptions {
 export class EmailService {
   private readonly logger = new Logger(EmailService.name);
 
-  constructor(private readonly config: ConfigService) {}
+  constructor(
+    private readonly config: ConfigService,
+    private readonly tap: NotificationTapService,
+  ) {}
 
   isConfigured(): boolean {
     const key = this.config.get<string>('RESEND_API_KEY')?.trim();
@@ -43,6 +54,15 @@ export class EmailService {
       this.config.get<string>('RECEIPT_EMAIL_FROM')?.trim() ||
       this.config.get<string>('OTP_EMAIL_FROM')?.trim();
     return Boolean(key && from);
+  }
+
+  /**
+   * Whether a caller that would otherwise skip on `isConfigured()` should go
+   * ahead and call `send` anyway. True in the simulator, so an unconfigured
+   * transport still reports the message it would have sent.
+   */
+  shouldAttempt(): boolean {
+    return this.isConfigured() || this.tap.enabled;
   }
 
   getSubjectPrefix(): string {
@@ -57,7 +77,28 @@ export class EmailService {
     );
   }
 
+  /**
+   * Sends, then reports the attempt to the simulator tap whether or not it
+   * went out — a console run with no Resend key still shows the message.
+   */
   async send(options: SendEmailOptions): Promise<boolean> {
+    const outcome = await this.deliver(options);
+    this.tap.record({
+      channel: 'email',
+      audience: options.audience ?? 'unknown',
+      to: options.to,
+      label: options.label ?? null,
+      subject: options.subject,
+      text: options.text,
+      delivered: outcome.ok,
+      detail: outcome.detail,
+    });
+    return outcome.ok;
+  }
+
+  private async deliver(
+    options: SendEmailOptions,
+  ): Promise<{ ok: boolean; detail: string | null }> {
     const apiKey = this.stripWrappingQuotes(
       this.config.get<string>('RESEND_API_KEY') ?? '',
     );
@@ -72,12 +113,15 @@ export class EmailService {
       this.logger.warn(
         'EmailService.send skipped: RESEND_API_KEY and a from address (RECEIPT_EMAIL_FROM or OTP_EMAIL_FROM) are required.',
       );
-      return false;
+      return {
+        ok: false,
+        detail: 'Not sent: RESEND_API_KEY or a from address is missing.',
+      };
     }
 
     if (!options.to.trim()) {
       this.logger.warn('EmailService.send skipped: empty recipient address.');
-      return false;
+      return { ok: false, detail: 'Not sent: no recipient address.' };
     }
 
     try {
@@ -108,16 +152,19 @@ export class EmailService {
         this.logger.error(
           `Resend send failed (to=${options.to}, subject="${options.subject}"): ${detail}`,
         );
-        return false;
+        return { ok: false, detail: `Resend rejected it: ${detail}` };
       }
-      return true;
+      return { ok: true, detail: null };
     } catch (err) {
       this.logger.error(
         `Resend send threw (to=${options.to}, subject="${options.subject}"): ${
           err instanceof Error ? err.message : String(err)
         }`,
       );
-      return false;
+      return {
+        ok: false,
+        detail: `Resend threw: ${err instanceof Error ? err.message : String(err)}`,
+      };
     }
   }
 

@@ -1,8 +1,17 @@
 import { ConfigService } from '@nestjs/config';
+import { NotificationTapService } from './notification-tap.service';
 import {
   WhatsappMessagingService,
   WhatsappTemplateNotConfiguredError,
 } from './whatsapp-messaging.service';
+
+/** Both services share one config; the tap is off, as in production. */
+function newWhatsapp(config: ConfigService): WhatsappMessagingService {
+  return new WhatsappMessagingService(
+    config,
+    new NotificationTapService(config),
+  );
+}
 
 function configFrom(values: Record<string, string | undefined>): ConfigService {
   return {
@@ -29,7 +38,7 @@ describe('WhatsappMessagingService utility templates', () => {
       text: () => Promise.resolve(''),
     });
     global.fetch = fetchMock as unknown as typeof fetch;
-    const svc = new WhatsappMessagingService(
+    const svc = newWhatsapp(
       configFrom({
         WHATSAPP_PROVIDER: 'meta',
         WHATSAPP_ACCESS_TOKEN: 'token',
@@ -70,7 +79,7 @@ describe('WhatsappMessagingService utility templates', () => {
   it('refuses to send session text when the template name is missing', async () => {
     const fetchMock = jest.fn();
     global.fetch = fetchMock as unknown as typeof fetch;
-    const svc = new WhatsappMessagingService(
+    const svc = newWhatsapp(
       configFrom({
         WHATSAPP_ACCESS_TOKEN: 'token',
         WHATSAPP_PHONE_NUMBER_ID: '123',

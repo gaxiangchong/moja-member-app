@@ -1,9 +1,25 @@
 import { ConfigService } from '@nestjs/config';
 import { generateKeyPairSync } from 'node:crypto';
+import { NotificationTapService } from './notification-tap.service';
 import { PushService } from './push.service';
 
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const PEM = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+
+/** Both services share one config; the tap is off, as in production. */
+function newPush(config: ConfigService): PushService {
+  return new PushService(config, new NotificationTapService(config));
+}
+
+/** The same, with the simulator tap recording. */
+function newPushWithTap(values: Record<string, string>): {
+  svc: PushService;
+  tap: NotificationTapService;
+} {
+  const config = configFrom({ ...values, SIMULATOR_ENABLED: 'true' });
+  const tap = new NotificationTapService(config);
+  return { svc: new PushService(config, tap), tap };
+}
 
 function configFrom(values: Record<string, string>): ConfigService {
   return { get: (key: string) => values[key] } as unknown as ConfigService;
@@ -55,11 +71,11 @@ describe('PushService', () => {
 
   describe('configuration', () => {
     it('is off when no service account is set', () => {
-      expect(new PushService(configFrom({})).isConfigured()).toBe(false);
+      expect(newPush(configFrom({})).isConfigured()).toBe(false);
     });
 
     it('is off when only some of the three fields are set', () => {
-      const svc = new PushService(configFrom({ FCM_PROJECT_ID: 'moja-test' }));
+      const svc = newPush(configFrom({ FCM_PROJECT_ID: 'moja-test' }));
       expect(svc.isConfigured()).toBe(false);
     });
 
@@ -69,9 +85,7 @@ describe('PushService', () => {
         client_email: 'push@moja-test.iam.gserviceaccount.com',
         private_key: PEM,
       });
-      const svc = new PushService(
-        configFrom({ FCM_SERVICE_ACCOUNT_JSON: json }),
-      );
+      const svc = newPush(configFrom({ FCM_SERVICE_ACCOUNT_JSON: json }));
       expect(svc.isConfigured()).toBe(true);
     });
 
@@ -81,7 +95,7 @@ describe('PushService', () => {
         client_email: 'push@moja-test.iam.gserviceaccount.com',
         private_key: PEM,
       });
-      const svc = new PushService(
+      const svc = newPush(
         configFrom({
           FCM_SERVICE_ACCOUNT_JSON: Buffer.from(json).toString('base64'),
         }),
@@ -91,7 +105,7 @@ describe('PushService', () => {
 
     it('sends nothing when it is not configured', async () => {
       const calls = mockFetch([]);
-      const svc = new PushService(configFrom({}));
+      const svc = newPush(configFrom({}));
 
       await expect(svc.send(['tok-a'], msg())).resolves.toEqual({
         sent: 0,
@@ -104,7 +118,7 @@ describe('PushService', () => {
   describe('sending', () => {
     it('posts one FCM request per token, with the tap payload', async () => {
       const calls = mockFetch([{ status: 200 }, { status: 200 }]);
-      const svc = new PushService(configFrom(account()));
+      const svc = newPush(configFrom(account()));
 
       const result = await svc.send(['tok-a', 'tok-b'], msg());
 
@@ -124,7 +138,7 @@ describe('PushService', () => {
 
     it('mints the access token once for a batch', async () => {
       const calls = mockFetch([{ status: 200 }, { status: 200 }]);
-      const svc = new PushService(configFrom(account()));
+      const svc = newPush(configFrom(account()));
 
       await svc.send(['tok-a', 'tok-b'], msg());
 
@@ -136,7 +150,7 @@ describe('PushService', () => {
 
     it('reuses the cached access token across sends', async () => {
       const calls = mockFetch([{ status: 200 }, { status: 200 }]);
-      const svc = new PushService(configFrom(account()));
+      const svc = newPush(configFrom(account()));
 
       await svc.send(['tok-a'], msg());
       await svc.send(['tok-b'], msg());
@@ -148,7 +162,7 @@ describe('PushService', () => {
 
     it('de-duplicates and ignores blank tokens', async () => {
       const calls = mockFetch([{ status: 200 }]);
-      const svc = new PushService(configFrom(account()));
+      const svc = newPush(configFrom(account()));
 
       const result = await svc.send(['tok-a', ' tok-a ', '  '], msg());
 
@@ -160,7 +174,7 @@ describe('PushService', () => {
 
     it('reports an unregistered token as stale so the caller drops it', async () => {
       mockFetch([{ status: 404, body: '{"error":{"status":"NOT_FOUND"}}' }]);
-      const svc = new PushService(configFrom(account()));
+      const svc = newPush(configFrom(account()));
 
       const result = await svc.send(['tok-a'], msg());
 
@@ -171,14 +185,14 @@ describe('PushService', () => {
       mockFetch([
         { status: 400, body: '{"error":{"status":"INVALID_ARGUMENT"}}' },
       ]);
-      const svc = new PushService(configFrom(account()));
+      const svc = newPush(configFrom(account()));
 
       expect((await svc.send(['tok-a'], msg())).staleTokens).toEqual(['tok-a']);
     });
 
     it('keeps the token when FCM is merely down', async () => {
       mockFetch([{ status: 503, body: 'unavailable' }]);
-      const svc = new PushService(configFrom(account()));
+      const svc = newPush(configFrom(account()));
 
       expect(await svc.send(['tok-a'], msg())).toEqual({
         sent: 0,
@@ -192,7 +206,7 @@ describe('PushService', () => {
         { status: 404, body: 'UNREGISTERED' },
         { status: 500, body: 'boom' },
       ]);
-      const svc = new PushService(configFrom(account()));
+      const svc = newPush(configFrom(account()));
 
       expect(await svc.send(['a', 'b', 'c'], msg())).toEqual({
         sent: 1,
@@ -212,7 +226,7 @@ describe('PushService', () => {
         }
         return Promise.reject(new Error('ECONNRESET'));
       }) as unknown as typeof fetch;
-      const svc = new PushService(configFrom(account()));
+      const svc = newPush(configFrom(account()));
 
       expect(await svc.send(['tok-a'], msg())).toEqual({
         sent: 0,
@@ -224,7 +238,7 @@ describe('PushService', () => {
       global.fetch = jest.fn(() =>
         Promise.resolve(new Response('bad key', { status: 400 })),
       ) as unknown as typeof fetch;
-      const svc = new PushService(configFrom(account()));
+      const svc = newPush(configFrom(account()));
 
       expect(await svc.send(['tok-a'], msg())).toEqual({
         sent: 0,
@@ -235,7 +249,7 @@ describe('PushService', () => {
 
   it('accepts a PEM pasted with escaped newlines, as .env holds it', async () => {
     const calls = mockFetch([{ status: 200 }]);
-    const svc = new PushService(
+    const svc = newPush(
       configFrom(account({ FCM_PRIVATE_KEY: PEM.replace(/\n/g, '\\n') })),
     );
 
@@ -255,3 +269,62 @@ function msg() {
     data: { tab: 'orders', orderNumber: '42' },
   };
 }
+
+describe('PushService and the simulator tap', () => {
+  const originalFetch = global.fetch;
+  afterEach(() => {
+    global.fetch = originalFetch;
+    jest.restoreAllMocks();
+  });
+
+  it('reports a push no Firebase project could send', async () => {
+    const { svc, tap } = newPushWithTap({});
+    global.fetch = jest.fn() as unknown as typeof fetch;
+
+    const out = await svc.send(['tok-a'], {
+      label: 'order_ready',
+      title: 'Order #12 is ready',
+      body: 'Come and collect it.',
+    });
+
+    expect(out).toEqual({ sent: 0, staleTokens: [] });
+    expect(global.fetch).not.toHaveBeenCalled();
+    const [only] = tap.list();
+    expect(only).toMatchObject({
+      channel: 'push',
+      audience: 'member',
+      to: '1 device(s)',
+      label: 'order_ready',
+      subject: 'Order #12 is ready',
+      text: 'Come and collect it.',
+      delivered: false,
+    });
+    expect(only.detail).toMatch(/service account/i);
+  });
+
+  it('records nothing when there is no device to push to', async () => {
+    const { svc, tap } = newPushWithTap({});
+    await svc.send([], { label: 'order_ready', title: 'T', body: 'B' });
+    expect(tap.list()).toEqual([]);
+  });
+
+  it('notes a partial delivery against the message', async () => {
+    const { svc, tap } = newPushWithTap(account());
+    mockFetch([
+      { status: 200 },
+      { status: 404, body: JSON.stringify({ error: { status: 'NOT_FOUND' } }) },
+    ]);
+
+    const out = await svc.send(['tok-a', 'tok-b'], {
+      label: 'order_ready',
+      title: 'T',
+      body: 'B',
+    });
+
+    expect(out.sent).toBe(1);
+    expect(out.staleTokens).toEqual(['tok-b']);
+    const [only] = tap.list();
+    expect(only.delivered).toBe(true);
+    expect(only.detail).toMatch(/1\/2 delivered; 1 token\(s\) dead/);
+  });
+});

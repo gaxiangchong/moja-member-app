@@ -36,8 +36,12 @@ function setup(
       update: jest.fn().mockResolvedValue({}),
     },
   };
+  const configured = opts.configured ?? true;
   const email = {
-    isConfigured: jest.fn().mockReturnValue(opts.configured ?? true),
+    isConfigured: jest.fn().mockReturnValue(configured),
+    // Real EmailService returns isConfigured() || tap.enabled; the tap is off
+    // in these tests, so the two answers are the same.
+    shouldAttempt: jest.fn().mockReturnValue(configured),
     send: jest.fn().mockResolvedValue(opts.sendOk ?? true),
   };
   const mailer = {

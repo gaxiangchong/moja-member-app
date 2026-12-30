@@ -164,7 +164,9 @@ export class OrderNotificationService {
       }
 
       const recipient = order.customer.email?.trim();
-      if (!recipient || !this.email.isConfigured()) {
+      // shouldAttempt(), not isConfigured(): under the simulator the notice is
+      // still handed to the sender so the console can show the member's copy.
+      if (!recipient || !this.email.shouldAttempt()) {
         this.logger.warn(
           `Order ${kind} notice for #${order.orderNumber} was not delivered: no WhatsApp template and no email recipient.`,
         );
@@ -176,6 +178,8 @@ export class OrderNotificationService {
         subject: `${this.email.getSubjectPrefix()} ${notice.emailSubject}`,
         html: notice.emailHtml,
         text: notice.emailText,
+        label: `order_${kind}`,
+        audience: 'member',
       });
       if (sent) {
         this.logger.log(
@@ -204,7 +208,9 @@ export class OrderNotificationService {
     notice: { title: string; body: string; orderNumber: number },
   ): Promise<void> {
     try {
-      if (!this.push.isConfigured()) return;
+      // Not isConfigured(): in the simulator the attempt must reach `send` so
+      // the console can show the push that an unconfigured project swallowed.
+      if (!this.push.shouldAttempt()) return;
       const tokens = await this.devices.tokensFor(customerId);
       if (tokens.length === 0) return;
       const result = await this.push.send(tokens, {
@@ -271,7 +277,11 @@ export class OrderNotificationService {
   async notifyStaffNewOrder(orderId: string): Promise<boolean> {
     try {
       const status = this.staffAlertStatus();
-      if (!status.on || !status.recipient) {
+      // `SHOP_ORDER_NOTIFY_EMAIL=off` means off, always. An unconfigured
+      // transport does not: under the simulator the alert is still built and
+      // handed to the sender, which records it as not sent and why. Showing
+      // the shop's copy of a new order is the console's main job.
+      if (!status.recipient || (!status.on && !this.email.shouldAttempt())) {
         this.logger.warn(
           `New-order staff email skipped for ${orderId}: ${status.reason}`,
         );
@@ -309,6 +319,8 @@ export class OrderNotificationService {
         subject: `${this.email.getSubjectPrefix()} ${alert.subject}`,
         html: alert.html,
         text: alert.text,
+        label: 'staff_order_alert',
+        audience: 'staff',
       });
       if (sent) {
         this.logger.log(

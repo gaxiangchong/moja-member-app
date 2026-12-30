@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { NotificationTapService } from './notification-tap.service';
 import { envFlagTrue } from '../config/env-flags';
 
 type Provider = 'meta' | 'twilio';
@@ -41,7 +42,10 @@ export type WhatsappUtilityTemplate = {
 export class WhatsappMessagingService {
   private readonly logger = new Logger(WhatsappMessagingService.name);
 
-  constructor(private readonly config: ConfigService) {}
+  constructor(
+    private readonly config: ConfigService,
+    private readonly tap: NotificationTapService,
+  ) {}
 
   isConfigured(): boolean {
     return this.resolveProvider() === 'twilio'
@@ -54,6 +58,43 @@ export class WhatsappMessagingService {
    * template id are missing, or when the provider rejects the send.
    */
   async sendUtilityTemplate(input: WhatsappUtilityTemplate): Promise<void> {
+    try {
+      await this.deliverUtilityTemplate(input);
+      this.recordTap(input, true, null);
+    } catch (err) {
+      this.recordTap(
+        input,
+        false,
+        err instanceof Error ? err.message : String(err),
+      );
+      throw err;
+    }
+  }
+
+  /** Reports the attempt to the simulator feed. No-op outside the simulator. */
+  private recordTap(
+    input: WhatsappUtilityTemplate,
+    delivered: boolean,
+    detail: string | null,
+  ): void {
+    this.tap.record({
+      channel: 'whatsapp',
+      audience: 'member',
+      to: input.toE164,
+      label: input.label,
+      subject:
+        input.metaTemplateName?.trim() ||
+        input.twilioContentSid?.trim() ||
+        null,
+      text: input.bodyParameters.join(' | '),
+      delivered,
+      detail,
+    });
+  }
+
+  private async deliverUtilityTemplate(
+    input: WhatsappUtilityTemplate,
+  ): Promise<void> {
     if (!this.isConfigured()) {
       throw new WhatsappTemplateNotConfiguredError(
         `${input.label} (WhatsApp credentials missing)`,
