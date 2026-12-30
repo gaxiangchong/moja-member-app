@@ -1,4 +1,17 @@
 ext {
+    // The app's own version, in one place because three things read it: the
+    // Play upload, the `App.getInfo()` string recorded against a push token,
+    // and the support answer to "which build are you on".
+    //
+    //  - appVersionName tracks the member app release the build was cut from,
+    //    and is what the member sees in Play and on the device.
+    //  - appVersionCode is a plain monotonic counter: Play requires a strictly
+    //    higher one for every upload and never lets a number be reused, not
+    //    even from an upload that was discarded. So bump it on every upload,
+    //    including a re-upload of the same versionName, and never move it back.
+    appVersionName = '1.0.0'
+    appVersionCode = 1
+
     minSdkVersion = 26
     compileSdkVersion = 37
     targetSdkVersion = 37

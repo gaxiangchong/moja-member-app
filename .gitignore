@@ -64,7 +64,11 @@ desktop.ini
 # never be updated again; leaking it means someone else can sign as us) and
 # the Firebase config.
 client-web/android/app/google-services.json
-client-web/android/app/*.keystore
-client-web/android/app/*.jks
 client-web/android/keystore.properties
 client-web/keystore.properties
+# Signing material anywhere in the tree, not just under android/app/: the
+# keystore belongs outside the repository altogether, and a path-specific rule
+# only protects the one directory someone happened to think of.
+*.jks
+*.keystore
+*.p12

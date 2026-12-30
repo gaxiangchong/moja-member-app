@@ -1,5 +1,25 @@
 apply plugin: 'com.android.application'
 
+/*
+ * Release signing. keystore.properties and the keystore itself are gitignored:
+ * the upload key must never reach the repository, and losing it means this app
+ * can never be updated again (see RELEASE.md).
+ *
+ * Everything below is conditional on the file being present and filled in, so
+ * a checkout without it still builds — `assembleDebug` works, and
+ * `assembleRelease` produces an unsigned artifact rather than failing with a
+ * confusing Gradle error. That matters for CI, which builds the app but must
+ * not hold the key.
+ */
+def keystorePropertiesFile = rootProject.file('keystore.properties')
+def keystoreProperties = new Properties()
+if (keystorePropertiesFile.exists()) {
+    keystorePropertiesFile.withInputStream { keystoreProperties.load(it) }
+}
+// Also requires storeFile to be filled in: a copy of the example left blank
+// would otherwise fail inside file() with a far less obvious error than this.
+def hasReleaseKeystore = keystoreProperties['storeFile']?.trim()
+
 def androidxAppCompatVersion = rootProject.ext.androidxAppCompatVersion
 def androidxCoordinatorLayoutVersion = rootProject.ext.androidxCoordinatorLayoutVersion
 def coreSplashScreenVersion = rootProject.ext.coreSplashScreenVersion
@@ -10,11 +30,27 @@ def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
 android {
     namespace = "com.mojamaison.member"
     compileSdk = rootProject.ext.compileSdkVersion
+
+    signingConfigs {
+        release {
+            if (hasReleaseKeystore) {
+                storeFile rootProject.file(keystoreProperties['storeFile'])
+                storePassword keystoreProperties['storePassword']
+                keyAlias keystoreProperties['keyAlias']
+                keyPassword keystoreProperties['keyPassword']
+            }
+        }
+    }
+
     defaultConfig {
         applicationId "com.mojamaison.member"
         minSdkVersion rootProject.ext.minSdkVersion
-        versionCode 1
-        versionName "1.0"
+        // targetSdk is deliberately not set here, matching the Capacitor
+        // template: AGP 9 defaults it to compileSdk (37), so it already meets
+        // Play's target-API requirement and tracks future Capacitor bumps.
+        // See RELEASE.md before changing this.
+        versionCode rootProject.ext.appVersionCode
+        versionName rootProject.ext.appVersionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -24,6 +60,11 @@ android {
     }
     buildTypes {
         release {
+            if (hasReleaseKeystore) {
+                signingConfig signingConfigs.release
+            } else {
+                logger.lifecycle('No signing key configured (keystore.properties missing or storeFile blank): the release build will be unsigned and cannot be uploaded to Play. See client-web/android/RELEASE.md')
+            }
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
