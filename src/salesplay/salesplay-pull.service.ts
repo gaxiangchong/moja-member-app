@@ -13,10 +13,25 @@ import {
 const RECEIPTS_RESOURCE = 'receipts';
 const CREDIT_NOTES_RESOURCE = 'credit_notes';
 
-/** Safety cap on pages per run so a bad cursor can never loop forever. */
-const MAX_PAGES_PER_RUN = 500;
+/** Safety cap on pages for a backfill, so a bad cursor can never loop forever. */
+const MAX_PAGES_PER_BACKFILL = 500;
+/**
+ * Page cap for a reconcile. The lookback is a few days, so one or two pages is
+ * the norm; a run that wants more than this is a symptom, not a workload, and
+ * the next run picks up anything genuinely missed.
+ */
+const MAX_PAGES_PER_RECONCILE = 20;
+/** Malaysia has no DST, so a fixed offset is exact. */
+const MYT_OFFSET_MS = 8 * 60 * 60 * 1000;
 
-/** The reconcile runs once per Malaysia calendar day; reported as the cadence. */
+/**
+ * The reconcile runs once per Malaysia calendar day; reported as the cadence.
+ *
+ * The cadence is not configurable here by design: webhooks are the real-time
+ * path and this pull only catches what they dropped, so running it oftener
+ * buys nothing and spends the account's rate limit — which is what drew
+ * SalesPlay's warning.
+ */
 const RECONCILE_INTERVAL_HOURS = 24;
 
 export type PullSummary = {
@@ -24,7 +39,12 @@ export type PullSummary = {
   pagesFetched: number;
   itemsSeen: number;
   itemsIngested: number;
-  stoppedReason: 'exhausted' | 'page_cap' | 'not_configured' | 'fetch_error';
+  stoppedReason:
+    | 'exhausted'
+    | 'page_cap'
+    | 'not_configured'
+    | 'fetch_error'
+    | 'repeated_cursor';
 };
 
 export type PosSyncHealth = {
@@ -263,8 +283,13 @@ export class SalesplayPullService {
       let cursor: string | null = opts.persistCursor
         ? await this.loadCursor(resource)
         : null;
+      // A backfill walks history and needs room; a reconcile covers a few days.
+      const maxPages = opts.persistCursor
+        ? MAX_PAGES_PER_BACKFILL
+        : MAX_PAGES_PER_RECONCILE;
+      const seenCursors = new Set<string>();
 
-      for (let page = 0; page < MAX_PAGES_PER_RUN; page++) {
+      for (let page = 0; page < maxPages; page++) {
         const result =
           resource === CREDIT_NOTES_RESOURCE
             ? await this.salesplay.getCreditNotesPage({
@@ -298,7 +323,17 @@ export class SalesplayPullService {
         cursor = result.nextCursor;
         if (opts.persistCursor) await this.saveCursor(resource, cursor);
         if (!cursor) break;
-        if (page === MAX_PAGES_PER_RUN - 1) summary.stoppedReason = 'page_cap';
+        // A cursor we have already followed means the server is handing back
+        // the same page: stop rather than spend the rate limit on a loop.
+        if (seenCursors.has(cursor)) {
+          this.logger.warn(
+            `SalesPlay ${resource} returned a repeated cursor; stopping this run.`,
+          );
+          summary.stoppedReason = 'repeated_cursor';
+          break;
+        }
+        seenCursors.add(cursor);
+        if (page === maxPages - 1) summary.stoppedReason = 'page_cap';
       }
 
       await this.markPulled(resource);
@@ -435,13 +470,20 @@ function salesplayFromDateTime(d: Date): string {
 }
 
 /** UTC-midnight Date for the current Asia/Kuala_Lumpur calendar day. */
-function startOfTodayMyt(): Date {
-  const shifted = new Date(Date.now() + 8 * 60 * 60 * 1000);
-  return new Date(
-    Date.UTC(
-      shifted.getUTCFullYear(),
-      shifted.getUTCMonth(),
-      shifted.getUTCDate(),
-    ),
+/**
+ * The instant the current Malaysian calendar day began, as a real UTC time.
+ *
+ * Shifting by +8h gives the MYT wall clock, from which the date is read; the
+ * same 8 hours then has to come back off, because midnight in MYT is 16:00
+ * UTC the day before. Leaving that out — as this did — put the boundary at
+ * 08:00 MYT and made "today" start eight hours late.
+ */
+export function startOfTodayMyt(): Date {
+  const shifted = new Date(Date.now() + MYT_OFFSET_MS);
+  const midnightMyt = Date.UTC(
+    shifted.getUTCFullYear(),
+    shifted.getUTCMonth(),
+    shifted.getUTCDate(),
   );
+  return new Date(midnightMyt - MYT_OFFSET_MS);
 }
